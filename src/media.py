@@ -249,3 +249,17 @@ def transcribe(
             wav,
         )
         return _recognize(wav, whisper, model, language)
+
+
+def bound_transcript(result, duration):
+    kept = []
+    for row in result["rows"]:
+        if not 0 <= row["t"] <= row["end"] < float("inf"):
+            raise ValueError("转写时间异常")
+        if row["t"] >= duration:
+            result.setdefault("outside", []).append(row)
+            continue
+        if row["end"] > duration:
+            row = dict(row, original_end=row["end"], end=duration)
+        kept.append(row)
+    result["rows"] = kept

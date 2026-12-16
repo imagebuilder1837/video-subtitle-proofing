@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:; object-src 'none'; connect-src 'none'; base-uri 'none'">
+<title>{{name}} · 阅读稿核对</title>
+<style>{{style}}</style>
+</head>
+<body>
+<header class="mast">
+  <div class="brand"><div class="seal" aria-hidden="true">校</div><div><h1>{{name}}</h1><div class="byline" id="byline">阅读稿 · 离线查阅</div></div></div>
+  <nav class="topnav" id="tabs" aria-label="检索范围"></nav>
+  <div class="help"><a id="saveTable" href="对照/声画差异.tsv" download>下载原表</a><button id="guideBtn">使用说明</button></div>
+</header>
+<main class="layout">
+ <aside class="sidebar" aria-label="筛选与检索">
+  <div class="filters">
+   <div class="selectrow"><select id="episode" aria-label="选择视频"></select><button class="pale" id="jumpBtn" title="按视频时间或编号打开">定位</button></div>
+   <div class="search"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7.5"/><path d="M15.5 15.5 22 22"/></svg><input type="search" autocomplete="off" id="query" placeholder="搜索画面、口播或编号" aria-label="关键词或编号"></div>
+   <div id="chips" class="chips"></div>
+   <div class="chiprow flex spread"><select id="category" aria-label="按类别筛选"></select><button class="small" id="resetBtn">清空筛选</button><button class="mobileOnly small" id="hideList">返回正文</button></div>
+  </div>
+  <div class="summary flex spread"><span id="hit" role="status"></span><span id="modeHint"></span></div>
+  <div class="scroll" id="list" aria-label="匹配记录"></div>
+  <div class="pager"><button class="pale" id="pageBack">上一页</button><span id="pageNo"></span><button class="pale" id="pageNext">下一页</button></div>
+ </aside>
+ <article class="reader" id="reader" aria-label="校对详情">
+  <div class="tools">
+   <button class="pale" id="toggleList">目录 · 筛选</button>
+   <button class="pale" id="prev">← 上一条</button><span id="cursor" class="mono"></span><button id="next" class="pale">下一条 →</button>
+   <span class="ml"></span><button class="small" id="historyBtn" hidden>返回原列表</button>
+   <a class="minimal" id="finalLink" rel="noopener" target="_blank">打开成稿 ↗</a><button class="small minimal" id="copy" title="复制带定位编号的本机链接">复制链接</button>
+  </div>
+  <div class="readerInner">
+   <section id="noResult" class="empty" hidden><h2>没有符合条件的记录</h2><p>试试缩短关键词，或切换到逐句对照查全文。</p><p><button class="pale" id="clearBtn">清空筛选</button></p></section>
+   <section id="item">
+    <div id="caseNote"></div>
+    <div id="meta" class="keyline"></div><h2 class="episode" id="title"></h2>
+    <div id="removed" hidden></div>
+    <section id="context"></section>
+    <section id="sideFacts"><div class="subhead"><h3 id="modeTitle"></h3></div>
+    <div id="cmp" class="compare"></div>
+    <div id="noteExtra"></div></section><div id="bits"></div>
+    <div class="playerbar">
+     <button id="listen" class="primary"><svg aria-hidden="true" width="13" height="13" viewBox="0 0 14 14" fill="currentColor"><path d="M2 1v12l10-6Z"/></svg><span id="verb">回放这一处</span></button>
+     <select id="rate" aria-label="播放速度"><option value="1">原速</option><option value=".85">0.85 倍</option><option value=".75">0.75 倍</option><option value=".6">0.6 倍</option><option value="1.25">1.25 倍</option></select>
+     <span class="cut" id="bounds"></span><span class="ml"></span>
+     <button class="small" id="closeVideo" hidden>收起视频</button><a class="small" id="openVideo" target="_blank" rel="noopener">原片 ↗</a>
+    </div>
+    <div id="stage" hidden><video id="video" playsinline controls preload="metadata"></video><div id="problem" role="alert" hidden></div></div>
+    <section id="pictures"></section><section id="machine"></section><section id="related"></section><footer id="footer" class="footnote"></footer>
+   </section>
+  </div>
+ </article>
+</main>
+<dialog id="guide">
+ <button class="closer" aria-label="关闭说明" data-close="guide">×</button>
+ <h2>怎样核对一处文字</h2>
+ <p>篇号以项目登记为准。成稿以讲述字幕为底，参考原声和上下文排除明显错误，按文意分段断句。原声补录可在“逐句对照”里单独筛选。同一行可有多处补录，筛选数按行计。</p>
+ <p><b>声画差异</b> 只列可能造成歧义的地方。按类别筛选，点每条可查正文取舍、截图和原片。原声栏用文字呈现可辨的差别，读音无法区分的同音字以语境判断。</p>
+ <p><b>逐句对照</b> 能跨行搜索正文。搜索跨行时，列表显示起始行，成稿原段标出涉及的各行。点击任意文字即可回到该行。画面摘录略去多数标点，原字形以图为准。整页引文、闪过的短字幕和按原声补录的内容都可单独筛选。</p>
+ <p><b>编者注</b> 收录正文中所有简注及依据。点段中的注释可查看出处，访问外部材料需要联网。“逐句对照”中可同时搜索章题、图表，用原图按钮看题板和表格。</p>
+ <p><b>草稿改动</b> 仅收录有草稿的篇目。按文字顺序自动对齐，略去独立标题和纯标点变化。高亮包括相邻改动之间的少量原字，空缺用 ∅ 标出。纯删节定位到相邻成稿，以便回查。</p>
+ <p><b>回放</b> 会在定位点前后各多留一小段。回放结束点只对本次播放生效。可拖动播放器进度条继续看。图片点击可放大，再点放大图切换原尺寸。</p>
+ <p><kbd>←</kbd> <kbd>→</kbd> 上下条　<kbd>空格</kbd> 回放或暂停　<kbd>/</kbd> 搜索　<kbd>Esc</kbd> 关闭弹窗</p>
+ <p class="muted">本页无需网络。请保留项目文件与工作台缓存的相对位置。定位时间为近似值。字幕切换和说话起止可能有先后。</p>
+ <div class="stack"><a href="校对说明.md" target="_blank">校对说明 ↗</a></div>
+</dialog>
+<dialog id="jumper"><button class="closer" data-close="jumper" aria-label="关闭定位">×</button><h2>按时间或编号定位</h2>
+<form id="jumpForm"><select style="width:100%" id="goEp" aria-label="定位到哪一篇"></select>
+<p><input autocomplete="off" id="goTime" placeholder="32:45.50 或 D001-002" aria-label="时间或编号"></p>
+<p class="muted">可输入分秒、时分秒、纯秒数或完整编号。时间跳到正在显示的字幕，空白处就近显示。</p><p id="status" aria-live="polite"></p>
+<button class="primary" type="submit">前往核对</button></form></dialog>
+<dialog id="zoom"><button class="closer" data-close="zoom" aria-label="关闭大图">×</button><img id="large" alt="放大后的原画面"><div class="flex spread" style="padding:8px 5px 0;color:#fff"><span id="picLabel"></span><a style="color:#e8dac5" id="raw" target="_blank" rel="noopener">原图 ↗</a></div></dialog>
+<noscript>请使用支持 JavaScript 的本地浏览器，或打开“对照”目录的表格。</noscript>
+<script type="application/json" id="archive">{{archive}}</script>
+<script>{{script}}</script>
+</body></html>

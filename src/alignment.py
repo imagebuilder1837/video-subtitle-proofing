@@ -1,6 +1,5 @@
 """以连续文字作锚点，跨越字幕和段落边界。"""
 
-import re
 from bisect import bisect_right
 from itertools import accumulate, pairwise
 
@@ -11,13 +10,10 @@ def norm(text):
     return "".join(ch.lower() for ch in text if ch.isalnum() or ch in "%％")
 
 
-IMAGE = re.compile(r"!\[[^\]]*\]\((<[^>]+>|(?:[^()\n]|\([^()\n]*\))*)\)")
-TITLE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
-
-
 def plain(text):
-    text = re.sub(r"（编者注[：:](?:[^（）]|（[^（）]*）)*）", "", text)
-    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", IMAGE.sub("", text))
+    from manuscript import parse
+
+    return "".join(parse(text)["paras"])
 
 
 def partition(parts, other, starts=()):
@@ -35,14 +31,14 @@ def partition(parts, other, starts=()):
     return [other[s:e] for s, e in pairwise(stops)]
 
 
-def compare(screen, audio, draft="", confirmed=False):
+def compare(screen, audio, draft=""):
     """文字相同时对齐，画面缺漏处保留原声的时间范围。"""
     screen = [x for x in screen if norm(x["text"])]
     audio = [x for x in audio if norm(x["text"])]
     if not screen and not audio:
         return []
     source = screen or audio
-    if screen and audio and not confirmed:
+    if screen and audio:
         # 字幕空档中的独立语句必须保留原声时刻，否则会吸附到相邻字幕。
         cursor = 0
         extra = []
@@ -61,7 +57,7 @@ def compare(screen, audio, draft="", confirmed=False):
     offset, result = 0, []
     for i, row in enumerate(source):
         flags = []
-        item = dict(row, flags=flags)
+        item = dict(row, id=f"M{i + 1:04}", flags=flags)
         if row.get("supplement"):
             flags.append("原声待补")
         if screen and audio:
@@ -86,6 +82,20 @@ def compare(screen, audio, draft="", confirmed=False):
             item["draft"] = prior[i]
             if prior[i] != chunks[i]:
                 flags.append("草稿有别")
+        if (
+            result
+            and screen
+            and not row.get("supplement")
+            and not result[-1].get("supplement")
+        ):
+            last = result[-1]
+            score = Levenshtein.normalized_similarity(chunks[i - 1], chunks[i])
+            if 0 <= row["t"] - last["end"] <= 0.25 and score >= 0.7:
+                group = last.setdefault("near", last["id"])
+                item["near"] = group
+                if "近似重复" not in last["flags"]:
+                    last["flags"].append("近似重复")
+                flags.append("近似重复")
         result.append(item)
     return result
 

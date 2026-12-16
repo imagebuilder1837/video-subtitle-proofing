@@ -43,9 +43,10 @@ def parser():
         ("export", "导出一路机器稿为 SRT"),
         ("sync", "识别手工改稿并更新定位"),
         ("find", "从正文定位原片"),
+        ("sheet", "批量查看字幕条或场景拼图"),
         ("frame", "截取高清画面"),
         ("clip", "提取原声片段"),
-        ("restore", "按取帧记录补齐旧对照页缓存"),
+        ("restore", "按取帧记录补齐截图缓存"),
         ("report", "导出当前对照网页和明细表"),
         ("summary", "生成项目校对说明"),
         ("cache", "统计或清理缓存"),
@@ -66,13 +67,16 @@ def parser():
             choice = sub.add_mutually_exclusive_group()
             choice.add_argument("--subtitle", type=Path)
             choice.add_argument("--track", type=int)
-        if name in ("init", "add", "summary"):
+        if name == "report":
+            sub.add_argument(
+                "--markdown", action="store_true", help="另存声画差异、补录和编者注依据"
+            )
+        if name in ("init", "add", "summary", "report"):
             continue
         if name in (
             "status",
             "prepare",
             "restore",
-            "report",
             "cache",
             "verify",
             "sync",
@@ -99,7 +103,14 @@ def parser():
             sub.add_argument("start", type=float)
             if name == "clip":
                 sub.add_argument("end", type=float)
-        if name == "restore":
+        if name == "finish":
+            sub.add_argument("--preview", action="store_true")
+        if name == "sheet":
+            sub.add_argument("--scene", action="store_true", help="查看候选画面")
+            sub.add_argument("--ids", nargs="+", default=[])
+            sub.add_argument("--doubts", action="store_true", help="只查机器疑点")
+            sub.add_argument("--step", type=float, help="按固定秒数查看场景")
+        if name in ("restore", "sheet"):
             sub.add_argument("--start", type=float, default=0)
             sub.add_argument("--end", type=float, default=math.inf)
         if name == "cache":
@@ -162,8 +173,10 @@ def run_one(a, args, tools):
     if cmd == "begin":
         return review.begin(a, args.owner)
     if cmd in ("finish", "shelve"):
-        return review.complete(a, args.owner, cmd == "shelve")
-    if cmd in ("sync", "find", "report", "export") and a.pending():
+        return review.complete(
+            a, args.owner, cmd == "shelve", getattr(args, "preview", False)
+        )
+    if cmd in ("sync", "find", "export") and a.pending():
         raise ValueError("请先运行 prepare，更新原片或配套材料")
     if cmd == "export":
         from reports import export
@@ -174,27 +187,14 @@ def run_one(a, args, tools):
         return {"changes": len(delta), "file": a.storage("changes")}
     if cmd == "find":
         return positioning.find(a, args.query)
-    if cmd == "report":
-        from reports import report
-
-        return report(a, tools)
     if cmd == "verify":
-        state = a.status(tools)
-        if state["status"] != "已校对" or state["pending"]:
-            raise ValueError(state)
-        review.images_present(a.markdown(), a.final)
-        review.validate(a.get("review"), a.state["duration"])
-        if sha(a.video) != a.get("review")["video"]:
-            raise ValueError("原视频内容有变动")
-        data = positioning.indexed(a)
-        weak = positioning.validate(a, data, a.markdown(), a.get("review")["notes"])
-        return {
-            "rows": len(data["rows"]),
-            "low_confidence": weak,
-            "notices": state["notices"],
-            "notes": len(a.get("review")["notes"]),
-            "state": state["status"],
-        }
+        return review.verify(a, tools)
+    if cmd == "sheet":
+        from pictures import sheet
+
+        return sheet(
+            a, args.scene, args.start, args.end, args.ids, args.doubts, args.step
+        )
     if cmd in ("frame", "clip"):
         t = args.start
         duration = a.state.get("duration") or float(
@@ -236,7 +236,7 @@ def main():
         missing = [key for key, x in paths.items() if x is None or not x.is_file()]
         missing += [
             key
-            for key in ["rapidfuzz", "av", "cv2", "numpy", "PIL"]
+            for key in ["rapidfuzz", "av", "cv2", "numpy", "PIL", "markdown_it"]
             if not importlib.util.find_spec(key)
         ]
         emit({"python": sys.executable, "tools": paths, "missing": missing})
@@ -260,10 +260,14 @@ def main():
             )
         )
         return 0
-    if args.cmd == "summary":
-        from reports import summary
+    if args.cmd in ("summary", "report"):
+        from reports import publish
 
-        emit(summary(project, tools))
+        emit(
+            publish(
+                project, tools, args.cmd == "report", getattr(args, "markdown", False)
+            )
+        )
         return 0
     failed = False
     for a in articles(project, args.id):

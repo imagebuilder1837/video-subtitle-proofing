@@ -15,7 +15,7 @@ import media
 
 SUBTITLES = (".srt", ".vtt", ".ass", ".ssa")
 CHANNELS = {"audio": "音频稿", "screen": "画面稿"}
-DERIVED = {"compare", "changes", "index"}
+DERIVED = {"compare", "changes", "index", "report"}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -318,23 +318,21 @@ class Article:
                 self.state["sources"],
                 self.state["results"],
                 self.state["files"].get("draft", {}).get("sha"),
-                self.reference(),
+                self.get("reference"),
+                self.get("review"),
             ]
         )
 
     def comparison(self, force=False, processed=None):
         from alignment import compare
 
-        basis = self.basis()
+        basis = signature([2, self.state["results"], self.state["files"].get("draft")])
         cached = None if force else self.get("compare")
         if cached and cached["basis"] == basis:
             return cached["rows"]
         audio, screen = self.get("audio"), self.get("screen")
         draft = read(self.file("draft")) if "draft" in self.item else ""
-        reference = self.reference()
-        rows = compare(
-            reference or screen["rows"], audio["rows"], draft, confirmed=bool(reference)
-        )
+        rows = compare(screen["rows"], audio["rows"], draft)
         self.put("compare", {"basis": basis, "rows": rows})
         if processed is not None:
             processed.append("compare")
@@ -359,6 +357,25 @@ class Article:
             for field in ("rows", "candidates"):
                 before, after = lines(old, field), lines(new, field)
                 if "".join(before) == "".join(after):
+                    if before == after:
+                        moved = [
+                            {
+                                "line": i,
+                                "old_line": i,
+                                "from": [row["text"]],
+                                "to": [other["text"]],
+                                "t": other["t"],
+                                "previous_t": row["t"],
+                                "previous_end": row["end"],
+                                "end": other["end"],
+                            }
+                            for i, (row, other) in enumerate(
+                                zip(old.get(field, []), new.get(field, [])), 1
+                            )
+                            if max(abs(row[k] - other[k]) for k in ("t", "end")) > 1
+                        ]
+                        if moved:
+                            differences[f"{name}.{field}"] = moved
                     continue
                 delta = changes(before, after)
                 for part in delta:
@@ -400,6 +417,8 @@ class Article:
         hashes = [v["sha"] for k, v in files.items() if k != "video"]
         if len(set(hashes)) < len(hashes):
             notices.append("导入材料内容相同，可能同源")
+        if self.get("audio", {}).get("outside"):
+            notices.append("片外转写待辨")
         active = (self.path / "session.json").exists()
         text = self.markdown()
         if active:
@@ -498,6 +517,8 @@ def prepare(a, tools, stage="all", force=False):
     for name in selected:
         with lock(ROOT / "venv" / f".{name}.lock", wait=True):
             result = recognize(a, tools, name, info)
+        if name == "audio" and result.get("source") == "Whisper":
+            media.bound_transcript(result, a.state["duration"])
         for row in result["rows"]:
             if not 0 <= row["t"] <= row["end"] or not isinstance(row["text"], str):
                 raise ValueError("请核对识别结果的时间与文字")
@@ -505,6 +526,8 @@ def prepare(a, tools, stage="all", force=False):
         confirmed = a.get("review", {}).get("results", {}).get(name)
         prior = a.confirmed(name)
         if confirmed and digest != confirmed and not prior.exists():
+            if not a.storage(name).exists() or signature(a.get(name)) != confirmed:
+                raise ValueError(f"请先从备份恢复上次确认的{CHANNELS[name]}")
             copy_input(a.storage(name), prior)
         a.put(name, result)
         if digest == confirmed:

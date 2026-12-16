@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import alignment
 import vision
 
 
@@ -64,6 +65,20 @@ class VisionTest(unittest.TestCase):
         data = vision.scan(self.video, options, Path("ocr"))
         self.assertEqual([(r["t"], r["end"]) for r in data["rows"]], [(0, 1), (2, 3)])
 
+    def test_continuous_identical_ocr_keeps_both_samples(self):
+        caption = np.zeros((180, 320, 3), np.uint8)
+        cv2.putText(caption, "TEST", (100, 165), 0, 1, (0, 255, 255), 2)
+        self.write(*[caption] * 8)
+        line = {"text": "TEST", "score": 0.95, "box": [[98, 5], [185, 33]]}
+        self.pipe.runBytes.return_value = {"code": 100, "data": [line]}
+        result = vision.scan(
+            self.video, {"roi": [0, 0.75, 1, 1], "color": "#FFFF00"}, Path("ocr")
+        )
+        (first,) = result["rows"]
+        self.assertEqual(
+            [(x["t"], x["end"]) for x in first["samples"]], [(0, 6), (6, 8)]
+        )
+
     def test_static_scene_covers_each_gap(self):
         blank = np.zeros((180, 320, 3), np.uint8)
         self.write(*[blank] * 5)
@@ -97,6 +112,8 @@ class VisionTest(unittest.TestCase):
         result = vision.scan(
             self.video, {"roi": [0, 0.75, 1, 1], "color": "#FFFF00"}, Path("ocr")
         )
+        rows = alignment.compare(result["rows"], [])
+        self.assertEqual([r["near"] for r in rows], ["M0001", "M0001"])
         self.assertEqual(
             [(r["t"], r["text"]) for r in result["rows"]], [(0, "1911"), (1, "1912")]
         )

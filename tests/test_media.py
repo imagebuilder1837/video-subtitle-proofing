@@ -14,6 +14,17 @@ import media
 TOOLS = media.tools(ROOT)
 
 
+class TranscriptTest(unittest.TestCase):
+    def test_whisper_overrun_keeps_original_boundaries_and_isolates_outside(self):
+        outside = {"t": 10, "end": 13, "text": "片外"}
+        result = {"rows": [{"t": 9, "end": 11, "text": "结尾"}, outside]}
+        media.bound_transcript(result, 10)
+        self.assertEqual(
+            result["rows"], [{"t": 9, "end": 10, "original_end": 11, "text": "结尾"}]
+        )
+        self.assertEqual(result["outside"], [outside])
+
+
 class ToolPathsTest(unittest.TestCase):
     def test_path_for_media_and_local_config_for_recognition(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

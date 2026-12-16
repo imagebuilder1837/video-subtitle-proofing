@@ -217,15 +217,15 @@ def _subtitle(pipe, rows, profile, start, end, frame, at):
         score, alt = recognize(255 - crop)
         if score > confidence and len(alt) >= len(text.replace("\n", "")):
             confidence, text = score, alt
+    sample = {"t": start, "end": end, "at": at, "text": text, "confidence": confidence}
     if rows and rows[-1]["text"] == text and rows[-1]["end"] == start:
         last = rows[-1]
+        last.setdefault("samples", [last.copy()]).append(sample)
         last["end"] = end
         if confidence > last["confidence"]:
             last.update(at=at, confidence=confidence)
     else:
-        rows.append(
-            {"t": start, "end": end, "at": at, "text": text, "confidence": confidence}
-        )
+        rows.append(sample)
 
 
 def _grid(image):
