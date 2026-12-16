@@ -1,0 +1,6 @@
+/venv/
+/.cache/
+/projects/
+/tools.local.json
+__pycache__/
+*.py[cod]

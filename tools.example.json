@@ -1,0 +1,5 @@
+{
+  "whisper": "D:/Apps/WhisperDesktop/Whisper.dll",
+  "model": "D:/Apps/WhisperDesktop/model/ggml-large-v3-turbo.bin",
+  "ocr": "D:/Apps/Umi-OCR/UmiOCR-data/plugins/win7_x64_PaddleOCR-json/PaddleOCR-json.exe"
+}
