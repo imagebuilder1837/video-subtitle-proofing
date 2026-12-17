@@ -6,7 +6,7 @@ from itertools import pairwise
 from rapidfuzz.distance import Levenshtein
 
 from alignment import norm, plain
-from positioning import align, find_span, word_offsets
+from positioning import align, find_span, related, word_offsets
 from workspace import signature
 
 TYPES = {"声画差异": "D", "编者注": "N", "原声补录": "S"}
@@ -44,14 +44,16 @@ class Numbers:
             "end": old.get("end", old["t"]),
         }
 
-    def resolve(self, key):
-        if key not in self.history:
-            return [key]
-        return list(
-            dict.fromkeys(
-                dest for k in self.history[key]["to"] for dest in self.resolve(k)
-            )
-        )
+    def resolve_lines(self, keys, by_machine=None):
+        lines = []
+        for key in keys:
+            if key in self.history:
+                lines.extend(self.resolve_lines(self.history[key]["to"]))
+            elif by_machine is not None and key.startswith("M"):
+                lines.extend(by_machine[key])
+            else:
+                lines.append(key)
+        return list(dict.fromkeys(lines))
 
 
 def automatic(row):
@@ -164,12 +166,6 @@ def anchor(text, span):
     return {"span": span, "left": text[max(0, a - 12) : a], "right": text[b : b + 12]}
 
 
-def related(rows, start, end):
-    return [r for r in rows if r["span"][0] < end and start < r["span"][1]] or [
-        next((r for r in rows if r["span"][1] >= start), rows[-1])
-    ]
-
-
 def link(notes, rows, ids):
     known = {r["id"]: r for r in rows}
     by_machine = defaultdict(list)
@@ -178,32 +174,26 @@ def link(notes, rows, ids):
             by_machine[key].append(r["id"])
     body = "".join(r["text"] for r in rows)
     for n in notes:
+        if n.get("lines"):
+            n["lines"] = ids.resolve_lines(n["lines"], by_machine)
+            if not n["lines"] or set(n["lines"]) - known.keys():
+                raise ValueError(f"请用 lines 关联有效字幕 {n.get('text', n['type'])}")
         prefix = TYPES.get(n["type"])
         if not prefix:
-            if "lines" in n:
-                n["lines"] = list(
-                    dict.fromkeys(v for k in n["lines"] for v in ids.resolve(k))
-                )
             continue
         if not n.get("ref"):
             n["ref"] = ids.issue(prefix)
         elif n["ref"] not in ids.old or not n["ref"].startswith(prefix):
             raise ValueError(f"请保留原编号或让工作台分配 {n['ref']}")
-        if n.get("lines"):
-            links = [
-                v
-                for k in n["lines"]
-                for v in (by_machine[k] if k.startswith("M") else ids.resolve(k))
-            ]
-        else:
-            links = [
+        if not n.get("lines"):
+            n["lines"] = [
                 r["id"]
                 for r in rows
                 if r["end"] > n["t"] and r["t"] < n.get("end", n["t"] + 0.001)
             ]
-        if not links or set(links) - known.keys():
+        links = n["lines"]
+        if not links:
             raise ValueError(f"请用 lines 关联有效字幕 {n['ref']}")
-        n["lines"] = list(dict.fromkeys(links))
         left, right = known[links[0]]["span"][0], known[links[-1]]["span"][1]
         if prefix == "S" or n.get("quote"):
             quote = n.get("quote", n["text"])
@@ -259,16 +249,8 @@ def revisions(a, rows, ids, prior):
         u, v = r["span"]
         for i, j, shift in stable:
             if (i < u or i == 0) and (v < j or j == len(original)):
-                item = r.copy()
-                item["span"] = [u + shift, v + shift]
-                if shift or any(line in ids.history for line in item["lines"]):
-                    matched = related(rows, *item["span"])
-                    item.update(
-                        lines=[x["id"] for x in matched],
-                        t=matched[0]["t"],
-                        end=matched[-1]["end"],
-                    )
-                kept.append(item)
+                lines = ids.resolve_lines(r["lines"])
+                kept.append(dict(r, span=[u + shift, v + shift], lines=lines))
                 break
     if same and text == original:
         return kept
@@ -294,8 +276,6 @@ def revisions(a, rows, ids, prior):
             "nq": text[v : v + 12],
             "span": [u, v],
             "lines": [x["id"] for x in lines],
-            "t": lines[0]["t"],
-            "end": lines[-1]["end"],
             "kind": {"replace": "文字改动", "insert": "成稿增加", "delete": "成稿删去"}[
                 tag
             ],

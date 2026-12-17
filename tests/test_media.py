@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import alignment
+import checks
 import media
 import proof
 
@@ -29,6 +30,7 @@ class TranscriptTest(unittest.TestCase):
             screen[0],
             {"t": 1, "end": 2, "text": "乙"},
             dict(screen[1], text="丁"),
+            {"t": 3, "end": 4, "text": "范围外"},
         ]
         rows = alignment.compare(screen, audio, "甲乙丙")
         a = SimpleNamespace(comparison=lambda: rows, pending=list)
@@ -129,13 +131,15 @@ class MediaTest(unittest.TestCase):
             "profile": {"roi": [0, 0.8, 1, 1]},
             "candidates": [{"times": [0.25, 1.5]}],
         }
-        a.get = {"screen": screen}.get
+        job = {"tag": "试校"}
+        a.path = self.directory
+        a.get = {"screen": screen, "session": job}.get
         rows = [
             {"id": f"M{i + 1:04}", "t": i / 20, "end": (i + 1) / 20, "at": i / 20}
             for i in range(35)
         ]
         a.comparison = lambda: rows
-        a.reference = lambda: [dict(rows[2], id="L001-0007")]
+        a.reference = lambda: [dict(rows[3], id="L001-0007")]
         batch = run(a, "sheet", "--compact")
         self.assertLess(len(batch["sheets"]), len(run(a, "sheet")["sheets"]))
         self.assertEqual(batch["frames"], len(rows))
@@ -143,15 +147,21 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(
             [(p["id"], p["at"]) for p in points], [(r["id"], r["at"]) for r in rows]
         )
-        self.assertEqual(batch, run(a, "sheet", "--compact"))
-        scene = run(a, "sheet", "--compact", "--scene", "--ids", "C0001")
+        scene = run(a, "sheet", "--scene", "--ids", "C0001", "--start", "1")
         frames = run(a, "frame", "--ids", "M0003", "L001-0007", "C0001")
-        self.assertEqual([p["at"] for p in frames], [0.1, 0.1, 0.25, 1.5])
-        self.assertEqual([p["at"] for p in scene["pages"][0]["items"]], [0.25, 1.5])
+        self.assertEqual(
+            [(p["id"], p["at"]) for p in frames],
+            [("M0003", 0.1), ("L001-0007", 0.15), ("C0001", 0.25), ("C0001", 1.5)],
+        )
+        self.assertEqual(scene["pages"][0]["items"], [{"id": "C0001", "at": 1.5}])
         self.assertTrue(all(p["file"].is_file() for p in frames))
-        raw = run(a, "frame", "1.5", "0.25")
-        self.assertEqual(raw[0]["file"], run(a, "frame", "1.5"))
-        self.assertNotEqual(raw[0]["file"].read_bytes(), raw[1]["file"].read_bytes())
+        last, first = (p["file"].read_bytes() for p in run(a, "frame", "1.5", "0.25"))
+        self.assertNotEqual(first, last)
+        self.assertEqual(run(a, "frame", "1.5").read_bytes(), last)
+        version = checks.save_preview(a, job["tag"], [dict(rows[20], id="L001-0007")])
+        page = run(a, "sheet", "--preview", version)["pages"][0]
+        point = run(a, "frame", "--preview", version, "--ids", "L001-0007")[0]
+        self.assertEqual((page["items"][0]["at"], point["at"]), (1, 1))
 
     @unittest.skipUnless(TOOLS["ffprobe"], "需要 ffprobe")
     def test_overlapping_fast_clips_use_original_timeline_and_stop_at_end(self):

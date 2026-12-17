@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import av
 from PIL import Image, ImageDraw, ImageFont
 
+from checks import frame_time, preview_rows, scene_times
 from media import select_rows, timestamp
 from workspace import inside, signature
 
@@ -74,8 +75,6 @@ def _extract(video, jobs):
 
 
 def _candidates(screen):
-    from checks import scene_times
-
     return [
         {"id": key, "at": t, "t": t, "end": t}
         for key, times in scene_times(screen).items()
@@ -84,12 +83,13 @@ def _candidates(screen):
 
 
 def _point(row):
-    at = row.get("at", (row["t"] + row["end"]) / 2)
-    return {"id": row["id"], "at": at}
+    return {"id": row["id"], "at": frame_time(row)}
 
 
-def frames(a, duration, times, keys, is_range=False):
+def frames(a, duration, times, keys, is_range=False, preview=None):
     points = [{"at": t} for t in times]
+    if preview is not None and not any(k.startswith("L") for k in keys):
+        raise ValueError("请用 --ids 指定预览底本中的 L 行")
     if keys or is_range:
         if a.pending():
             raise ValueError("请先运行 prepare")
@@ -100,7 +100,9 @@ def frames(a, duration, times, keys, is_range=False):
         if "M" in kinds:
             rows.extend(a.comparison())
         if "L" in kinds:
-            rows.extend(a.reference() or [])
+            rows.extend(
+                preview_rows(a, preview) if preview is not None else a.reference() or []
+            )
         if "C" in kinds:
             rows.extend(_candidates(a.get("screen")))
         selected = select_rows(rows, 0, math.inf, keys, is_range=is_range)
@@ -155,13 +157,18 @@ def recipe(t, roi=None, small=False):
     return spec
 
 
-def sheet(a, scene, start, end, keys, doubts, step, compact=False, is_range=False):
+def sheet(
+    a, scene, start, end, keys, doubts, step, compact=False, is_range=False,
+    preview=None,
+):
     if a.pending():
         raise ValueError("请先运行 prepare")
     screen = a.get("screen")
     roi = None if scene else screen.get("profile", {}).get("roi")
     if not 0 <= start < end:
         raise ValueError("拼图起止时间有误")
+    if preview is not None and (scene or doubts):
+        raise ValueError("预览底本请按 L 行或时段查阅")
     if step is not None:
         if not scene or not 0 < step < math.inf:
             raise ValueError("等间隔取帧请选场景并指定正数间隔")
@@ -177,6 +184,8 @@ def sheet(a, scene, start, end, keys, doubts, step, compact=False, is_range=Fals
         ]
     elif scene:
         rows = _candidates(screen)
+    elif preview is not None:
+        rows = preview_rows(a, preview)
     elif any(k.startswith("L") for k in keys):
         rows = a.reference() or []
     else:
@@ -265,7 +274,7 @@ def illustrate(a, lines, doc, *, verify=False):
             ensure(
                 line,
                 "pictures",
-                [line.get("at", (line["t"] + line["end"]) / 2)],
+                [frame_time(line)],
                 roi if line["kind"] == "底部字幕" else None,
             )
     for _, h in structures(doc):

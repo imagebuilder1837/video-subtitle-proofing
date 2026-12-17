@@ -6,7 +6,7 @@ from urllib.parse import unquote
 import calibration
 import positioning
 from alignment import changes, norm
-from checks import coverage, handoff_checks, prepare_checks, validate_check
+from checks import coverage, handoff_checks, prepare_checks, save_preview, validate_check
 from manuscript import parse
 from workspace import (
     CHANNELS,
@@ -20,17 +20,6 @@ from workspace import (
     sha,
     signature,
 )
-
-
-def materials(a):
-    if a.body_markers(load(a.project / "project.json")) != a.body_after:
-        raise ValueError(f"{a.id} 正文界标配置已改变，请重新读取项目")
-    if a.pending():
-        raise ValueError("请先运行 prepare，准备当前视频的校对材料")
-    for name in CHANNELS:
-        if signature(a.get(name)) != a.state["results"][name]:
-            raise ValueError(f"{CHANNELS[name]}与领取依据有出入，请恢复或重新识别")
-    return a.basis()
 
 
 def skip_reason(a, tools):
@@ -80,7 +69,7 @@ def claim(project, numbers, owner, tools):
 def begin(a, owner):
     if not owner.strip():
         raise ValueError("请填写本篇的编辑者标识")
-    basis = materials(a)
+    basis = a.materials()
     if a.get("session"):
         raise ValueError("篇目已被领取，请查看 session.json 中的编辑者和工作目录")
     text = a.markdown()
@@ -153,10 +142,6 @@ def check_records(a, record, ref, data, *, preview=False):
     by_id = {r["id"]: r for r in rows}
     body = "".join(r["text"] for r in rows)
     keys = [r["id"] for r in rows]
-    annotations = data["doc"]["annotations"]
-    refs = {n["ref"] for n in record["notes"] if n["type"] == "编者注"}
-    if {n.get("id") for n in annotations} != refs or len(annotations) != len(refs):
-        raise ValueError("请逐条核对正文编者注与记录中的文字及出处")
     for row, hit in zip(rows, data["rows"]):
         if hit["span"] != row["span"] or hit["body"] != row["text"]:
             raise ValueError(f"请核对底本和成稿 {row['id']}")
@@ -186,6 +171,7 @@ def check_records(a, record, ref, data, *, preview=False):
         a.state["duration"],
         a.get("audio").get("source") != "无音轨",
         preview=preview,
+        screen=a.get("screen"),
     )
     supplements = {
         key for n in record["notes"] if n["type"] == "原声补录" for key in n["lines"]
@@ -219,7 +205,7 @@ def verify(a, tools, *, full=False):
     ref = a.get("reference")
     if not ref or sha(a.video) != record["video"] or ref["video"] != record["video"]:
         raise ValueError("原片或校对底本有变动")
-    materials(a)
+    a.materials()
     for name in CHANNELS:
         old = a.confirmed(name)
         if (
@@ -227,7 +213,14 @@ def verify(a, tools, *, full=False):
         ) != record["results"][name]:
             raise ValueError(f"请恢复上次确认时的{CHANNELS[name]}")
     data = positioning.indexed(a)
-    weak = positioning.validate(a, data, a.markdown(), record["notes"])
+    weak = positioning.validate(
+        a,
+        data,
+        a.markdown(),
+        record["notes"],
+        ref["rows"],
+        revisions=record.get("revisions", []),
+    )
     scope = check_records(a, record, ref, data)
     return {
         "owner": record.get("owner"),
@@ -249,7 +242,7 @@ def submit(a, job):
     text = record["text"]
     if signature(a.markdown()) != job["base"] and a.markdown() != text:
         raise ValueError("编辑期间成稿被修改，已保留两个版本")
-    materials(a)
+    a.materials()
     if (
         record.get("draft") != a.state["files"].get("draft", {}).get("sha")
         or record.get("body_after", {}) != a.body_after
@@ -286,13 +279,6 @@ def session(a, owner):
     return job
 
 
-def check_inputs(a, job, cfg):
-    if materials(a) != job["basis"] or cfg["basis"] != job["basis"]:
-        raise ValueError("素材或底本发生变化，请搁置并重新领取")
-    if signature(a.markdown()) != job["base"]:
-        raise ValueError("编辑期间成稿被修改，已保留两个版本")
-
-
 def corrections(cfg):
     replacements = cfg.get("replace", {})
     if not isinstance(replacements, dict) or not all(
@@ -312,19 +298,11 @@ def handoff(a, owner, successor):
     if not successor.strip() or successor == owner:
         raise ValueError("请填写新编辑者的独立标识")
     text, cfg, record = a.work_inputs(job)
-    check_inputs(a, job, cfg)
-    rows = []
-    if job.get("handoff", {}).get("lines") or any(
-        str(k).startswith("L") for c in record["checks"] for k in c.get("lines", [])
-    ):
-        ids = calibration.Numbers(a.id, a.get("reference", {}), a.get("review", {}))
-        rows = calibration.calibrate(a, parse(a.body(text)), corrections(cfg), ids)
-    transfer = handoff_checks(a, record["checks"], rows, job)
     next_job = {
         "owner": successor,
         "base": job["base"],
         "basis": job["basis"],
-        "handoff": transfer,
+        "handoff": handoff_checks(a, record["checks"], job),
     }
     return start_round(a, next_job, text, cfg, record)
 
@@ -344,6 +322,8 @@ def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None)
         owner = job["owner"]
     else:
         job = session(a, owner)
+        if "ready" in job and not (shelve or preview or ready):
+            raise ValueError("待提交的工作稿请按轮次执行 finish --accept")
     work = inside(a.path / "工作", job["tag"])
     if "commit" in job:
         if shelve or preview or ready:
@@ -352,14 +332,11 @@ def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None)
     if shelve:
         a.storage("session").unlink()
         return work
-    text, cfg, record = a.work_inputs(job)
-    check_inputs(a, job, cfg)
+    text, cfg, record = a.work_inputs(job, accept=accept is not None)
     if not text.strip():
         raise ValueError("工作稿为空")
     body = a.body(text)
     stamp = a.work_signature(text, cfg, record)
-    if "ready" in job and not (ready or preview) and job["ready"] != stamp:
-        raise ValueError("交接后正文、校准或检查记录已改变，请负责人重新确认")
     prior = a.get("review", {})
     old = a.get("reference", {})
     video = a.state["files"]["video"]["sha"]
@@ -388,21 +365,26 @@ def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None)
         edits=prior.get("edits", []),
     )
     for edit in record["edits"]:
-        edit["lines"] = list(
-            dict.fromkeys(v for k in edit["lines"] for v in ids.resolve(k))
-        )
+        edit["lines"] = ids.resolve_lines(edit["lines"])
     ref = {"video": video, "rows": rows, "history": ids.history}
-    data = positioning.build(a, text, record["notes"], source=rows)
-    weak = positioning.validate(a, data, text, record["notes"], rows)
+    data = positioning.build(
+        a, text, record["notes"], source=rows, revisions=record["revisions"]
+    )
+    record["revisions"] = data["revisions"]
+    weak = positioning.validate(
+        a, data, text, record["notes"], rows, revisions=record["revisions"]
+    )
     scope = check_records(a, record, ref, data, preview=preview)
     if preview:
         path = work / "预览.json"
+        version = save_preview(a, job["tag"], rows)
         before = a.body(a.markdown()) if a.final.is_file() else a.draft_body()
         delta = changes(before.splitlines(), body.splitlines())
         moved = position_changes(old["rows"], rows) if old else {}
         save(
             path,
             {
+                "preview": version,
                 "reference": ref,
                 "index": data,
                 "review": record,
@@ -414,6 +396,7 @@ def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None)
         )
         return {
             "file": path,
+            "preview": version,
             "read": record.get("read") is True,
             "open": record.get("open", []),
             "changes": len(delta),
@@ -423,7 +406,6 @@ def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None)
             "low_confidence": weak,
             "coverage": scope,
         }
-    check_inputs(a, job, cfg)
     current = a.work_inputs(job)
     if current[0] != text or a.work_signature(*current) != stamp:
         raise ValueError("核验期间工作稿有变动，请核对后重试")

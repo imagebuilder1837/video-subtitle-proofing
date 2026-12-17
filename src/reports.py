@@ -17,7 +17,7 @@ from rapidfuzz.distance import Levenshtein
 import pictures
 import positioning
 import review
-from workspace import CHANNELS, articles, inside, load, lock, read, save, signature
+from workspace import CHANNELS, Article, inside, load, lock, read, save, signature
 
 
 def clock(t):
@@ -44,7 +44,7 @@ def export(a, channel):
 
 TEMPLATE = Path(__file__).parent / "reader"
 PAGE = "声画差异.html"
-REPORT_VERSION = 5
+REPORT_VERSION = 6
 
 
 def evidence(a, record):
@@ -113,22 +113,29 @@ def make_part(a, state, audit=None):
         "seconds": a.state.get("duration", 0),
         "paras": 0,
         "state": state["status"],
-        "notices": state["notices"],
+        "notices": state["notices"].copy(),
     }
     part = {"meta": meta, "deco": {}, "history": {}, **{k: [] for k in "LDNRS"}}
+    if state["status"] == "提交中":
+        raise ValueError("请先用 finish 继续上次提交")
     if not record:
         if a.get("reference"):
             raise ValueError("请恢复上次提交的 review.json")
         return part
-    if "commit" in a.get("session", {}):
-        raise ValueError("请先用 finish 继续上次提交")
     ref = a.get("reference")
     if not a.markdown() or not ref:
         raise ValueError("请从备份恢复成稿或校对底本")
     if ref["video"] != record["video"]:
         raise ValueError("请先完成中断的提交")
     changed = record["video"] != a.state["files"]["video"]["sha"]
-    data = positioning.build(a, a.markdown(), record["notes"], source=ref["rows"])
+    data = positioning.build(
+        a,
+        a.markdown(),
+        record["notes"],
+        source=ref["rows"],
+        revisions=record.get("revisions", []),
+    )
+    meta["notices"].extend(data["conflicts"])
     doc = data["doc"]
     part["deco"] = doc["deco"]
     part["history"] = ref["history"]
@@ -231,7 +238,7 @@ def make_part(a, state, audit=None):
             lines[key].setdefault("edits", []).append(
                 [edit["old"], edit["new"], edit["reason"], edit["source"]]
             )
-    part["R"] = [dict(r, i=i) for r in record["revisions"]]
+    part["R"] = [dict(r, i=i) for r in data["revisions"]]
     if changed:
         for _, head in positioning.structures(doc):
             head.pop("images", None)
@@ -246,42 +253,48 @@ def make_part(a, state, audit=None):
     return part
 
 
+def file_mark(path):
+    try:
+        stat = path.stat()
+        return [stat.st_size, stat.st_mtime_ns]
+    except FileNotFoundError:
+        return None
+
+
+def image_marks(a):
+    return {name: file_mark(a.storage(name)) for name in ("state", "images")}
+
+
 def stamp(a):
     paths = [
         a.final,
         a.video,
-        *[
-            a.storage(k)
-            for k in ("state", "session", "review", "reference", "images", *CHANNELS)
-        ],
+        *(a.storage(k) for k in ("session", "review", "reference", *CHANNELS)),
         *(a.confirmed(k) for k in CHANNELS),
         *(a.file(k) for k in ("draft", "subtitle", "transcript") if k in a.item),
     ]
-    marks = []
-    for path in paths:
-        if path.exists():
-            stat = path.stat()
-            marks.append((stat.st_size, stat.st_mtime_ns))
-        else:
-            marks.append(None)
-    return signature([REPORT_VERSION, a.item, a.body_after, marks])
+    job = a.get("session", {})
+    if "ready" in job and "commit" not in job:
+        paths.extend(a.work_paths(job))
+    marks = [file_mark(p) for p in paths]
+    return {
+        "inputs": signature([REPORT_VERSION, a.item, a.body_after, marks]),
+        **image_marks(a),
+    }
 
 
-def article_part(a, tools):
+def article_part(a, state, version):
     cache = a.get("report")
-    version = stamp(a)
     if cache and cache["version"] == version:
         if not cache["part"]["meta"].get("changed") and a.state.get(
             "image_source"
         ) == a.state.get("files", {}).get("video", {}).get("sha"):
             pictures.restore(a.video, a.cache, a.get("images", {}))
         return cache["part"]
-    state = a.status(tools)
-    text = a.markdown()
     part = make_part(a, state)
-    if text != a.markdown():
-        raise ValueError("导出期间成稿有修改")
-    a.put("report", {"version": stamp(a), "part": part})
+    # 生成截图会在篇目锁内补写取帧凭据和原片摘要，其他输入仍按导出前的版本核对。
+    version.update(image_marks(a))
+    a.put("report", {"version": version, "part": part})
     return part
 
 
@@ -416,17 +429,21 @@ def archive(project, parts):
     return db
 
 
+def render_page(name, raw):
+    template = read(TEMPLATE / "index.html")
+    return (
+        template.replace("{{style}}", read(TEMPLATE / "reader.css"))
+        .replace("{{script}}", read(TEMPLATE / "reader.js"))
+        .replace("{{name}}", html.escape(name))
+        .replace("{{archive}}", raw)
+    )
+
+
 def assemble(project, db, markdown):
     raw = json.dumps(
         db, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).replace("<", "\\u003c")
-    template = read(TEMPLATE / "index.html")
-    page = (
-        template.replace("{{style}}", read(TEMPLATE / "reader.css"))
-        .replace("{{script}}", read(TEMPLATE / "reader.js"))
-        .replace("{{name}}", html.escape(db["name"]))
-        .replace("{{archive}}", raw)
-    )
+    page = render_page(db["name"], raw)
     with tempfile.TemporaryDirectory(dir=project) as d:
         temp = Path(d)
         for dest, content in details(project / "对照", db, markdown):
@@ -440,7 +457,71 @@ def assemble(project, db, markdown):
         (temp / PAGE).replace(project / PAGE)
 
 
-def summary(project, tools, enabled):
+def summary_entry(a, state, enabled):
+    record = a.get("review", {})
+    name = a.item.get("title") or a.final.stem
+    title = name.replace("|", r"\|")
+    if a.final.is_file():
+        title = f"[{title}]({quote(a.item['final'])})"
+    scope = "—"
+    if record:
+        if not (ref := a.get("reference")):
+            raise ValueError(f"请恢复第 {a.id} 篇的校对底本")
+        c = review.coverage(record, ref["rows"], screen=a.get("screen"))
+        checks = []
+        if c["viewed"] or not c["legacy"]:
+            checks.append(f"按编号核看字幕 {c['viewed']}/{c['subtitles']} 行")
+        if c["legacy"]:
+            checks.append(f"历史画面检查按时段记录（{len(c['legacy'])} 段）")
+        if c["inherited"]:
+            checks.append(f"沿用历史全量结论 {c['inherited']} 行")
+        if c["scene_count"] or c["frames"]:
+            checks.append(f"场景 {c['scene_count']} 组，查帧 {len(c['frames'])} 张")
+        if c["screen"]:
+            checks.append(f"场景核查 {len(c['screen'])} 段")
+        checks.append(f"听音 {sum(end - t for t, end in c['heard']):.1f} 秒")
+        scope = "，".join(checks)
+    line = (
+        f"|{a.id}|{title}|{state['status']} {'、'.join(state['notices'])}"
+        f"|{state['method'] or '—'}|{scope}|"
+    )
+    notes = []
+    nlist = [
+        n
+        for n in record.get("notes", [])
+        if n["type"] not in ("标题", "分隔", "配图", "表格")
+    ]
+    if nlist:
+        notes.extend(["", f"## {a.id}　{name}", ""])
+    for n in nlist:
+        sources = n.get("source", "")
+        if isinstance(sources, list):
+            sources = " ".join(f"[{k}]({v})" if v else k for k, v in sources)
+        stamp = clock(n["t"])
+        if enabled and n.get("ref"):
+            stamp = f"[{stamp}]({PAGE}#{n['ref']})"
+        notes.append(f"- {stamp}　{n['type']}　{n['text']} {sources}".rstrip())
+    return line, notes
+
+
+def check_versions(project, manifest, versions):
+    try:
+        current = load(project / "project.json")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"项目清单读取失败，请核对 project.json 后重试。{exc}") from exc
+    before, after = manifest["items"], current["items"]
+    if current != manifest or list(before) != list(after):
+        changed = sorted(
+            k for k in before.keys() | after.keys() if before.get(k) != after.get(k)
+        )
+        scope = "、".join(changed) or "全项目"
+        raise ValueError(f"项目清单发生变化（{scope}），请重试")
+    changed = [a.id for a, version in versions.items() if stamp(a) != version]
+    if changed:
+        raise ValueError(f"篇目 {'、'.join(changed)} 的材料发生变化，请重试")
+
+
+def delivery_data(project, tools, manifest, enabled, audit=None):
     lines = [f"# {project.name[9:]} · 校对说明", ""]
     if enabled:
         lines += [f"[逐句对照与原片]({PAGE})", ""]
@@ -448,74 +529,31 @@ def summary(project, tools, enabled):
         lines += ["[迁入时的校对说明](其他/校对说明.md)", ""]
     lines += ["|篇号|文稿|状态|检查方式|实际检查|", "|---|---|---|---|---|"]
     notes = []
-    for a in articles(project):
-        state = a.status(tools)
-        record = a.get("review", {})
-        name = a.item.get("title") or a.final.stem
-        title = name.replace("|", r"\|")
-        if a.final.is_file():
-            title = f"[{title}]({quote(a.item['final'])})"
-        scope = "—"
-        if record:
-            if not (ref := a.get("reference")):
-                raise ValueError(f"请恢复第 {a.id} 篇的校对底本")
-            c = review.coverage(record, ref["rows"])
-            checks = []
-            if c["viewed"] or not c["legacy"]:
-                checks.append(f"按编号核看字幕 {c['viewed']}/{c['subtitles']} 行")
-            if c["legacy"]:
-                checks.append(f"历史画面检查按时段记录（{len(c['legacy'])} 段）")
-            if c["inherited"]:
-                checks.append(f"沿用历史全量结论 {c['inherited']} 行")
-            if c["scenes"] or c["frames"]:
-                checks.append(f"场景 {len(c['scenes'])} 组，查帧 {len(c['frames'])} 张")
-            if c["screen"]:
-                checks.append(f"场景核查 {len(c['screen'])} 段")
-            checks.append(f"听音 {sum(end - t for t, end in c['heard']):.1f} 秒")
-            scope = "，".join(checks)
-        lines.append(
-            f"|{a.id}|{title}|{state['status']} {'、'.join(state['notices'])}|{state['method'] or '—'}|{scope}|"
-        )
-        nlist = [
-            n
-            for n in record.get("notes", [])
-            if n["type"] not in ("标题", "分隔", "配图", "表格")
-        ]
-        if nlist:
-            notes.extend(["", f"## {a.id}　{name}", ""])
-        for n in nlist:
-            sources = n.get("source", "")
-            if isinstance(sources, list):
-                sources = " ".join(f"[{k}]({v})" if v else k for k, v in sources)
-            stamp = clock(n["t"])
-            if enabled and n.get("ref"):
-                stamp = f"[{stamp}]({PAGE}#{n['ref']})"
-            notes.append(f"- {stamp}　{n['type']}　{n['text']} {sources}".rstrip())
-    return "\n".join(lines + notes) + "\n"
-
-
-def report_data(project, tools, audit=None):
-    parts = []
-    versions = {}
-    for a in articles(project):
+    parts, versions = [], {}
+    for key in manifest["items"]:
         try:
+            a = Article(project, key, manifest)
             with a.guard():
                 a.state = a.get("state", {})
                 if audit is None:
-                    part = article_part(a, tools)
-                    versions[a.id] = stamp(a)
-                else:
-                    versions[a.id] = stamp(a)
-                    part = make_part(a, a.status(tools), audit)
-                parts.append(part)
+                    versions[a] = stamp(a)
+                state = a.status(tools)
+                line, entries = summary_entry(a, state, enabled)
+                lines.append(line)
+                notes.extend(entries)
+                if enabled:
+                    part = (
+                        article_part(a, state, versions[a])
+                        if audit is None
+                        else make_part(a, state, audit)
+                    )
+                    parts.append(part)
         except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
-            action = "导出失败，请修复后用 report 重试" if audit is None else "验收失败"
-            raise ValueError(f"{a.id} {action}。{exc}") from exc
-    overview = summary(project, tools, True)
-    for a in articles(project):
-        if versions.get(a.id) != stamp(a):
-            raise ValueError(f"生成对照期间第 {a.id} 篇发生变化，请重试")
-    return overview, archive(project, parts)
+            action = "导出失败，请修复后重试" if audit is None else "验收失败"
+            raise ValueError(f"{key} {action}。{exc}") from exc
+    if audit is None:
+        check_versions(project, manifest, versions)
+    return "\n".join(lines + notes) + "\n", archive(project, parts) if enabled else None
 
 
 def publish(project, tools, enable=False, markdown=False):
@@ -523,13 +561,11 @@ def publish(project, tools, enable=False, markdown=False):
     with lock(project / "审校/.project.lock", wait=True):
         config = load(manifest)
         enabled = enable or config.get("report", False)
+        overview, db = delivery_data(project, tools, config, enabled)
         if enabled:
-            overview, db = report_data(project, tools)
             assemble(project, db, markdown)
             if not config.get("report"):
                 save(manifest, dict(config, report=True))
-        else:
-            overview = summary(project, tools, enabled)
         save(project / "校对说明.md", overview)
     return project / (PAGE if enable else "校对说明.md")
 
@@ -554,7 +590,7 @@ class ReaderPage(HTMLParser):
             self.in_archive = False
             if self.archive is not None:
                 raise ValueError(f"{PAGE} 重复嵌入对照数据")
-            self.archive = json.loads(data)
+            self.archive = data
 
 
 def differing_field(expected, actual):
@@ -573,11 +609,12 @@ def record_label(row):
 def verify_page(project, db):
     page = ReaderPage()
     try:
-        page.feed(read(project / PAGE))
+        text = read(project / PAGE)
+        page.feed(text)
         page.close()
+        data = json.loads(page.archive) if page.archive is not None else None
     except (OSError, ValueError) as exc:
         raise ValueError(f"{PAGE} 缺失或无法读取对照数据。{exc}") from exc
-    data = page.archive
     if data is None:
         raise ValueError(f"{PAGE} 缺少对照数据")
     if not isinstance(data, dict):
@@ -605,6 +642,11 @@ def verify_page(project, db):
         elif isinstance(expected, dict) and isinstance(actual, dict):
             where += " " + differing_field(expected, actual)
         raise ValueError(f"{PAGE} {where} 与当前稿件或校对记录不符")
+    expected = render_page(db["name"], page.archive)
+    if text != expected:
+        lines = zip_longest(io.StringIO(expected), io.StringIO(text))
+        line = next(i for i, (a, b) in enumerate(lines, 1) if a != b)
+        raise ValueError(f"{PAGE} 第 {line} 行与当前模板不符，请运行 summary 刷新")
     for url in page.links:
         path = urlsplit(url)
         if path.scheme in ("http", "https"):
@@ -635,27 +677,26 @@ def verify_text(path, expected):
         raise ValueError(f"{path} 格式有误。{exc}") from exc
 
 
-def verify_project(project, tools):
-    with lock(project / "审校/.project.lock", wait=True):
-        enabled = load(project / "project.json").get("report", False)
-        path = project / "校对说明.md"
-        audit = {
-            "summary": path.is_file(),
-            "report": enabled,
-            "records": 0,
-            "tables": 0,
-            "pictures": 0,
-        }
-        if enabled:
-            overview, db = report_data(project, tools, audit)
-            verify_page(project, db)
-            audit["records"] = sum(len(db[k]) for k in "LDNRS")
-            for dest, content in details(project / "对照", db, False):
-                verify_text(dest, content)
-                audit["tables"] += 1
-        elif path.is_file():
-            overview = summary(project, tools, False)
-        else:
-            return audit
-        verify_text(path, overview)
+def verify_files(project, tools, manifest, *, require_summary):
+    enabled = manifest.get("report", False)
+    path = project / "校对说明.md"
+    audit = {
+        "summary": path.is_file(),
+        "report": enabled,
+        "records": 0,
+        "tables": 0,
+        "pictures": 0,
+    }
+    if not audit["summary"]:
+        if enabled or require_summary:
+            raise ValueError(f"缺少 {path}")
         return audit
+    overview, db = delivery_data(project, tools, manifest, enabled, audit)
+    if enabled:
+        verify_page(project, db)
+        audit["records"] = sum(len(db[k]) for k in "LDNRS")
+        for dest, content in details(project / "对照", db, False):
+            verify_text(dest, content)
+            audit["tables"] += 1
+    verify_text(path, overview)
+    return audit

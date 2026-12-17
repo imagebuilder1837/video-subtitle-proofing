@@ -3,7 +3,8 @@
 import re
 from bisect import bisect_right
 from collections import defaultdict, deque
-from itertools import accumulate
+from itertools import accumulate, pairwise
+from urllib.parse import unquote
 
 from rapidfuzz.distance import Levenshtein
 
@@ -11,7 +12,9 @@ from alignment import changes, norm, partition, plain
 from manuscript import parse, structures
 from workspace import signature
 
-INDEX_VERSION = 6
+INDEX_VERSION = 7
+
+STRUCTURES = {"image": "配图", "table": "表格", "rule": "分隔"}
 
 
 def find_span(text, quote, start=0, stop=None, left="", right=""):
@@ -146,20 +149,152 @@ def locate(rows, query):
     return results
 
 
+def related(rows, start, end):
+    return [r for r in rows if r["span"][0] < end and start < r["span"][1]] or [
+        next((r for r in rows if r["span"][1] >= start), rows[-1])
+    ]
+
+
+def revision_positions(records, source, rows, paras):
+    if not records or not rows:
+        return []
+    body = "".join(paras)
+    before = "".join(r["text"] for r in source)
+    points = {}
+    if before != body:
+        edges = sorted({0, len(before)} | {x for r in records for x in r["span"]})
+        chunks = partition(
+            [before[i:j] for i, j in pairwise(edges)],
+            body,
+            set(accumulate(map(len, paras), initial=0)),
+        )
+        points = dict(zip(edges, accumulate(map(len, chunks), initial=0)))
+    known = {r["id"]: r for r in rows}
+    result = []
+    for r in records:
+        u, v = (points.get(x, x) for x in r["span"])
+        matched = []
+        if u == v:
+            # 删除位置常在相邻两行之间，分界处的标点可能划归任意一侧。
+            for key in r["lines"]:
+                if key in known:
+                    left, right = known[key]["span"]
+                    if not norm(body[u:left] + body[right:u]):
+                        matched.append(known[key])
+        if not matched:
+            matched = related(rows, u, v)
+        item = dict(
+            r,
+            span=[u, v],
+            lines=[x["id"] for x in matched],
+            t=matched[0]["t"],
+            end=matched[-1]["end"],
+        )
+        if points and body[u:v] != before[slice(*r["span"])]:
+            item["pending"] = True
+        result.append(item)
+    return result
+
+
+def note_positions(note, targets, body, lines):
+    linked = [lines[k] for k in note.get("lines", []) if k in lines]
+    choices = set(range(len(targets)))
+    if note["type"] == "配图" and note.get("source"):
+        source = unquote(note["source"])
+        choices = {
+            i for i, (h, _) in enumerate(targets) if unquote(h["url"]) == source
+        }
+    annotation = note["type"] == "编者注"
+    if annotation and note.get("body"):
+        # 人工原句紧邻注释。自动摘录则覆盖整行，可能包含注释后的文字。
+        quote = norm(note["body"])
+        if linked and norm(body[linked[0][0] : linked[-1][1]]) == quote:
+            choices = {
+                i for i, (_, at) in enumerate(targets)
+                if linked[0][0] <= at <= linked[-1][1]
+            }
+        else:
+            choices = {
+                i for i, (_, at) in enumerate(targets)
+                if norm(body[:at]).endswith(quote)
+            }
+    if len(targets) > 1 and linked:
+        # 注释跟在原句后面，题板和图表放在关联正文前面。
+        choices &= {
+            i
+            for i, (_, at) in enumerate(targets)
+            if any(left <= at - int(annotation) < right for left, right in linked)
+        }
+    return choices
+
+
+def assignments(entries, targets, body, lines):
+    todo = [(n, note_positions(n, targets, body, lines)) for n in entries]
+    result = {}
+    while todo:
+        n, choices = min(todo, key=lambda pair: len(pair[1]))
+        if not choices:
+            return None
+        if len(choices) > 1:
+            free = sorted(set(range(len(targets))) - result.keys())
+            if len(free) != len(todo) or len({e["t"] for e, _ in todo}) != len(free):
+                return None
+            for i, (entry, allowed) in zip(free, sorted(todo, key=lambda p: p[0]["t"])):
+                if i not in allowed:
+                    return None
+                result[i] = entry
+            break
+        i = next(iter(choices))
+        result[i] = n
+        todo = [(e, allowed - {i}) for e, allowed in todo if e is not n]
+    return result
+
+
 def attach(doc, notes, candidates, rows):
+    body = "".join(doc["paras"])
+    offsets = list(accumulate(map(len, doc["paras"]), initial=0))
+    lines = {r["id"]: r["span"] for r in rows}
+    groups = defaultdict(list)
+    for ann in doc["annotations"]:
+        key = "编者注", ann["note"].rstrip("。")
+        groups[key].append((ann, offsets[ann["p"] - 1] + ann["at"]))
+    for p, h in structures(doc):
+        key = STRUCTURES.get(h["k"], "标题"), norm(h["name"])
+        groups[key].append((h, offsets[p - 1]))
+    manual = defaultdict(list)
+    for n in notes:
+        kind = n["type"]
+        if kind == "编者注":
+            manual[kind, n["text"].rstrip("。")].append(n)
+        elif kind == "标题" or kind in STRUCTURES.values():
+            manual[kind, norm(n.get("text", ""))].append(n)
+    conflicts = []
+    for key in dict.fromkeys([*groups, *manual]):
+        kind, name = key
+        items, targets = manual[key], groups[key]
+        pairs = assignments(items, targets, body, lines)
+        if pairs is None or kind == "编者注" and len(items) != len(targets):
+            refs = "、".join(n["ref"] for n in items if n.get("ref"))
+            conflicts.append(
+                f"{kind}“{name}”定位冲突 {refs}，请核对原句、关联行或配图路径"
+            )
+            continue
+        for i, n in pairs.items():
+            target = targets[i][0]
+            if kind == "编者注":
+                target["id"] = n["ref"]
+            else:
+                target["note"] = n
     headings = defaultdict(deque)
-    manual = defaultdict(deque)
     for r in candidates:
         if r["reason"] in ("h1", "h2", "h3", "h4", "h5", "h6", "标题"):
             headings[norm(r["text"])].append(r)
-    for n in notes:
-        if n["type"] in ("标题", "配图", "表格", "分隔"):
-            manual[norm(n["text"])].append(n)
-    headings.update(manual)
     titles = []
     for p, h in structures(doc):
-        queue = headings[norm(h["name"])]
-        note = queue.popleft() if queue else None
+        note = h.pop("note", None)
+        if h["k"] not in STRUCTURES and (queue := headings[norm(h["name"])]):
+            machine = queue.popleft()
+            note = note or machine
         if not note:
             note = next((r for r in rows if r["p"] >= p), rows[-1] if rows else None)
             h["coarse"] = True
@@ -179,43 +314,48 @@ def attach(doc, notes, candidates, rows):
                 "p": p,
             }
         )
-    by_text = defaultdict(deque)
-    for n in notes:
-        if n["type"] == "编者注":
-            by_text[n["text"].rstrip("。")].append(n)
-    for annotation in doc["annotations"]:
-        queue = by_text[annotation["note"].rstrip("。")]
-        if queue:
-            annotation["id"] = queue.popleft().get("ref")
-    return titles
+    return titles, conflicts
 
 
-def build(a, text, notes, current=None, source=None):
+def build(a, text, notes, current=None, source=None, *, revisions=()):
     if source is None:
         source = a.reference() or a.comparison()
     candidates = a.get("screen", {}).get("candidates", [])
     body = a.body(text) if text or a.final.is_file() else ""
-    basis = signature([INDEX_VERSION, source, notes, candidates])
+    basis = signature([INDEX_VERSION, source, notes, candidates, revisions])
     digest = signature(body)
     if current and current["basis"] == basis and current["hash"] == digest:
         return current
     doc = parse(body)
     rows = align(source, doc["paras"])
-    titles = attach(doc, notes, candidates, rows)
+    titles, conflicts = attach(doc, notes, candidates, rows)
     return {
         "hash": digest,
         "basis": basis,
         "rows": rows,
         "titles": titles,
         "doc": doc,
+        "revisions": revision_positions(revisions, source, rows, doc["paras"]),
+        "conflicts": conflicts,
     }
 
 
 def indexed(a, refresh=False):
     text = a.markdown()
     current = None if refresh else a.get("index")
-    notes = a.get("review", {}).get("notes", [])
-    result = build(a, text, notes, current)
+    source = a.reference()
+    if source is None:
+        source, record = a.comparison(), {}
+    else:
+        record = a.get("review", {})
+    result = build(
+        a,
+        text,
+        record.get("notes", []),
+        current,
+        source,
+        revisions=record.get("revisions", []),
+    )
     if result != current:
         a.put("index", result)
     return result
@@ -250,7 +390,7 @@ def find(a, query):
     return sorted(hits, key=lambda h: h["t"])
 
 
-def validate(a, data, text, notes, source=None):
+def validate(a, data, text, notes, source=None, *, revisions=None):
     source = source if source is not None else a.reference() or a.comparison()
     rows = data["rows"]
     duration = a.state["duration"]
@@ -264,17 +404,18 @@ def validate(a, data, text, notes, source=None):
         for r in group:
             if not 0 <= r["t"] < duration or not r["t"] <= r["end"] <= duration + 0.1:
                 raise ValueError(f"定位越出原片范围 {r['t']}–{r['end']}")
-    doc = parse(a.body(text))
-    if rows != align(source, doc["paras"]) or "".join(doc["paras"]) != "".join(
+    expected = build(a, text, notes, source=source, revisions=revisions or ())
+    doc = expected["doc"]
+    if rows != expected["rows"] or "".join(doc["paras"]) != "".join(
         r["body"] for r in rows
     ):
         raise ValueError("正文或时间与定位有出入")
-    if (
-        attach(doc, notes, a.get("screen").get("candidates", []), rows)
-        != data["titles"]
-        or doc != data["doc"]
-    ):
+    if expected["conflicts"]:
+        raise ValueError("、".join(expected["conflicts"]))
+    if expected["titles"] != data["titles"] or doc != data["doc"]:
         raise ValueError("标题、注释或配图定位有出入")
+    if revisions is not None and expected["revisions"] != data["revisions"]:
+        raise ValueError("草稿改动定位有出入，请用 sync --rebuild 重建")
     if (
         len(rows) > 1
         and len({r["t"] for r in source}) == 1

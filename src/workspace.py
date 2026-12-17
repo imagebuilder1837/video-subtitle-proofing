@@ -335,7 +335,14 @@ class Article:
             or not self.storage(name).is_file()
         ]
 
-    def basis(self):
+    def materials(self):
+        if self.body_markers(load(self.project / "project.json")) != self.body_after:
+            raise ValueError(f"{self.id} 正文界标配置已改变，请重新读取项目")
+        if self.pending():
+            raise ValueError("请先运行 prepare，准备当前视频的校对材料")
+        for name in CHANNELS:
+            if signature(self.get(name)) != self.state["results"][name]:
+                raise ValueError(f"{CHANNELS[name]}与领取依据有出入，请恢复或重新识别")
         inputs = [
             self.state["sources"],
             self.state["results"],
@@ -438,13 +445,20 @@ class Article:
     def reviewed_body(self, record):
         return self.body(record["text"], after=record.get("body_after", {}))
 
-    def work_inputs(self, job):
+    def work_paths(self, job):
         work = inside(self.path / "工作", job["tag"])
-        return (
-            read(work / "稿件.md"),
-            load(work / "校准.json"),
-            load(work / "记录.json"),
-        )
+        return work / "稿件.md", work / "校准.json", work / "记录.json"
+
+    def work_inputs(self, job, *, accept=False):
+        manuscript, calibration, checks = self.work_paths(job)
+        text, cfg, record = read(manuscript), load(calibration), load(checks)
+        if self.materials() != job["basis"] or cfg["basis"] != job["basis"]:
+            raise ValueError("素材或底本发生变化，请搁置并重新领取")
+        if signature(self.markdown()) != job["base"]:
+            raise ValueError("编辑期间成稿被修改，已保留两个版本")
+        if accept and self.work_signature(text, cfg, record) != job["ready"]:
+            raise ValueError("交接后正文、校准或检查记录已改变，请负责人重新确认")
+        return text, cfg, record
 
     def work_signature(self, text, cfg, record):
         # 项目可在轮到发布时填写正文范围外的信息。
@@ -498,16 +512,12 @@ class Article:
         if "commit" in active:
             phase = "提交中"
         elif "ready" in active:
-            phase = "校对中"
-            if (
-                not todo
-                and signature(text) == active["base"]
-                and self.basis() == active["basis"]
-                and self.work_signature(*self.work_inputs(active)) == active["ready"]
-            ):
+            try:
+                self.work_inputs(active, accept=True)
                 phase = "待提交"
-            else:
-                notices.append("交接后稿件或材料有变化，请负责人复核")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                phase = "校对中"
+                notices.append(f"请负责人复核交接材料。{exc}")
         elif active:
             phase = "校对中"
         elif not text:

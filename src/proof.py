@@ -15,9 +15,12 @@ from workspace import (
     CHANNELS,
     ROOT,
     Article,
+    article_id,
     articles,
     directory,
     init,
+    load,
+    lock,
     prepare,
     register,
     sha,
@@ -81,14 +84,14 @@ def parser():
             sub.add_argument("ids", nargs="+", help="按优先级排列的篇号")
             sub.add_argument("--owner", required=True)
             continue
-        if name in (
-            "status",
-            "prepare",
-            "restore",
-            "cache",
-            "verify",
-            "sync",
-        ):
+        if name == "verify":
+            scope = sub.add_mutually_exclusive_group()
+            scope.add_argument("id", nargs="?", help="单篇验收，省略则验收整项目")
+            scope.add_argument(
+                "--batch", nargs="+", metavar="ID", help="验收指定篇目和全项目交付文件"
+            )
+            sub.add_argument("--full", action="store_true", help="要求全量检查")
+        elif name in ("status", "prepare", "restore", "cache", "sync"):
             sub.add_argument("id", nargs="?", help="省略则处理所有篇目")
         else:
             sub.add_argument("id")
@@ -103,8 +106,6 @@ def parser():
             sub.add_argument("--owner", required=True)
         if name == "handoff":
             sub.add_argument("--to", required=True, help="新编辑者标识")
-        if name == "verify":
-            sub.add_argument("--full", action="store_true", help="要求全量检查")
         if name == "export":
             sub.add_argument("channel", choices=CHANNELS)
         if name == "sync":
@@ -113,6 +114,8 @@ def parser():
             sub.add_argument("query")
         if name == "frame":
             sub.add_argument("times", type=float, nargs="*", help="一个或多个取帧秒数")
+        if name in ("sheet", "frame"):
+            sub.add_argument("--preview", metavar="VERSION", help="按本轮预览底本取帧")
         if name == "clip":
             sub.add_argument("start", type=float, nargs="?", default=0)
             sub.add_argument("end", type=float, nargs="?", help="分段时默认到片尾")
@@ -223,7 +226,11 @@ def run_one(a, args, tools, audio=None):
         return export(a, args.channel)
     if cmd == "sync":
         delta = positioning.updated(a, args.rebuild)
-        return {"changes": len(delta), "file": a.storage("changes")}
+        return {
+            "changes": len(delta),
+            "file": a.storage("changes"),
+            "conflicts": a.get("index")["conflicts"],
+        }
     if cmd == "find":
         return positioning.find(a, args.query)
     if cmd == "verify":
@@ -257,6 +264,7 @@ def run_one(a, args, tools, audio=None):
             args.step,
             compact=args.compact,
             is_range=args.range,
+            preview=args.preview,
         )
     if cmd in ("frame", "clip"):
         duration = a.state.get("duration") or float(
@@ -275,7 +283,7 @@ def run_one(a, args, tools, audio=None):
             )
         from pictures import frames
 
-        return frames(a, duration, args.times, args.ids, args.range)
+        return frames(a, duration, args.times, args.ids, args.range, args.preview)
     if cmd == "restore":
         from pictures import restore
 
@@ -297,18 +305,39 @@ def prepare_audio(a, tools, force):
 
 
 def run_articles(project, args, tools):
-    batch = list(articles(project, args.id))
-    delivery = args.cmd == "verify" and args.id is None
-    if delivery:
-        if not batch:
+    if args.cmd != "verify" or args.id is not None:
+        return run_batch(list(articles(project, args.id)), args, tools)
+
+    import reports
+
+    with lock(project / "审校/.project.lock", wait=True):
+        manifest = load(project / "project.json")
+        items = manifest["items"]
+        if not items:
             raise ValueError("项目尚未登记篇目")
+        all_articles = {k: Article(project, k, manifest) for k in items}
+        keys = dict.fromkeys(article_id(n, items) for n in args.batch or items)
+        batch = [all_articles[k] for k in keys]
         seen = {}
-        for a in batch:
+        for a in all_articles.values():
             for path in (a.video, a.final):
                 if path in seen:
                     raise ValueError(f"篇目 {seen[path]} 和 {a.id} 共用路径 {path}")
                 seen[path] = a.id
+        versions = {a: reports.stamp(a) for a in all_articles.values()}
+        try:
+            if run_batch(batch, args, tools):
+                return 1
+            audit = reports.verify_files(
+                project, tools, manifest, require_summary=bool(args.batch)
+            )
+        finally:
+            reports.check_versions(project, manifest, versions)
+        emit({"project": project.name, "articles": len(batch), "result": audit})
+    return 0
 
+
+def run_batch(batch, args, tools):
     failed = False
     with ExitStack() as stack:
         work = {}
@@ -322,6 +351,7 @@ def run_articles(project, args, tools):
         for a in batch:
             try:
                 if args.cmd == "status":
+                    a.state = a.get("state", {})
                     emit(a.status(tools))
                     continue
                 audio = work[a.id].result() if work else None
@@ -332,16 +362,6 @@ def run_articles(project, args, tools):
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 emit({"id": a.id, "error": str(exc)})
                 failed = True
-    if delivery and not failed:
-        from reports import verify_project
-
-        emit(
-            {
-                "project": project.name,
-                "articles": len(batch),
-                "result": verify_project(project, tools),
-            }
-        )
     return int(failed)
 
 

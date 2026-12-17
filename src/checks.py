@@ -1,8 +1,13 @@
 """将实际查阅的材料关联到确认行，分开统计字幕、场景和原声。"""
 
+import re
 from collections import Counter
+from functools import cache
 
 from alignment import norm
+from workspace import inside, load, save, signature
+
+LINE_FIELDS = ("kind", "source", "t", "end")
 
 
 def expand_ids(ordered, keys, is_range=False):
@@ -30,33 +35,77 @@ def scene_times(screen):
     }
 
 
-def _identity(row):
-    return [row.get(k) for k in ("kind", "source", "t", "end")]
+def frame_time(row):
+    return row.get("at", (row["t"] + row["end"]) / 2)
 
 
-def _retain_lines(check, unchanged):
-    dropped = [k for k in check.get("lines", []) if k not in unchanged]
-    if dropped:
-        check["previous_lines"] = check.get("previous_lines", []) + dropped
-        check["lines"] = [k for k in check["lines"] if k in unchanged]
+def _version(a, tag, rows):
+    return signature([tag, a.state["files"]["video"]["sha"], rows])[:12]
+
+
+def save_preview(a, tag, rows):
+    fields = ("id", *LINE_FIELDS, "at")
+    lines = [{k: r[k] for k in fields if k in r} for r in rows]
+    version = _version(a, tag, lines)
+    work = inside(a.path / "工作", tag)
+    save(work / "底本" / f"{version}.json", lines)
+    return version
+
+
+def preview_rows(a, version, tag=None):
+    tag = tag or a.get("session", {}).get("tag")
+    if not tag or not re.fullmatch("[0-9a-f]{12}", str(version)):
+        raise ValueError("请用 finish --preview 取得本轮底本版本，核看 L 行时填写 preview")
+    work = inside(a.path / "工作", tag)
+    path = inside(work, f"底本/{version}.json")
+    if not path.is_file() or _version(a, tag, rows := load(path)) != version:
+        raise ValueError(f"请核对本轮预览底本 {version} 和原片")
+    return rows
+
+
+def _anchors(rows):
+    return {r["id"]: [r.get(k) for k in LINE_FIELDS] for r in rows}
+
+
+def _line_links(before, rows):
+    def unique(anchors):
+        result = {}
+        for key, values in anchors.items():
+            identity = tuple(values)
+            result[identity] = key if identity not in result else None
+        return result
+
+    after = _anchors(rows)
+    if before == after:
+        return {key: key for key in before}
+    destinations = unique(after)
+    return {
+        key: destinations[identity]
+        for identity, key in unique(before).items()
+        if key and destinations.get(identity)
+    }
+
+
+def _retain_lines(check, links):
+    if "lines" in check:
+        keys = check["lines"]
+        check["lines"] = [links[k] for k in keys if k in links]
+        if keys != check["lines"]:
+            check.setdefault("previous_lines", keys)
 
 
 def _inherit(record, prior, rows, old):
-    unchanged = {
-        r["id"]
-        for r in rows
-        if r["id"] in old and _identity(old[r["id"]]) == _identity(r)
-    }
+    links = _line_links(_anchors(old.values()), rows)
     legacy = "check_version" not in prior
     record.pop("legacy_exclusions", None)
     if (legacy and prior.get("mode") == "全量") or "legacy_exclusions" in prior:
         excluded = set(prior.get("legacy_exclusions", []))
+        eligible = {v: old[k] for k, v in links.items() if k not in excluded}
         record["legacy_exclusions"] = [
             r["id"]
             for r in rows
-            if r["id"] in excluded
-            or r["id"] not in unchanged
-            or norm(r["text"]) != norm(old[r["id"]]["text"])
+            if r["id"] not in eligible
+            or norm(r["text"]) != norm(eligible[r["id"]]["text"])
         ]
     checks = []
     for original in prior.get("checks", []):
@@ -65,7 +114,7 @@ def _inherit(record, prior, rows, old):
             c["legacy"] = True
         if c.get("round") and c["round"] == prior.get("round") and prior.get("owner"):
             c.setdefault("owner", prior["owner"])
-        _retain_lines(c, unchanged)
+        _retain_lines(c, links)
         checks.append(c)
     return checks
 
@@ -89,7 +138,11 @@ def _link_machine(checks, rows, machine):
             for i, key in enumerate(keys)
         ):
             continue
-        if r["t"] == machine[keys[0]]["t"] and r["end"] == machine[keys[-1]]["end"]:
+        if (
+            r["t"] == machine[keys[0]]["t"]
+            and r["end"] == machine[keys[-1]]["end"]
+            and r["source"] == "".join(machine[k]["text"] for k in keys)
+        ):
             links.update(dict.fromkeys(keys, r["id"]))
     for c in checks:
         if "machine" in c:
@@ -118,8 +171,9 @@ def validate_check(c, duration):
         or any(m not in ("画面", "原声") for m in media)
     ):
         raise ValueError("请在 media 指明实际检查的画面或原声")
-    if "frames" in c:
-        _frame_bounds(c["frames"], duration)
+    for key in ("frames", "line_frames"):
+        if key in c:
+            _frame_bounds(c[key], duration)
     t, end = c.get("t"), c.get("end", c.get("t"))
     if type(t) not in (int, float) or type(end) not in (int, float):
         raise ValueError("请填写实际核查的字幕编号、场景组或时间")
@@ -129,20 +183,17 @@ def validate_check(c, duration):
         raise ValueError("听音请提供实际起止时间")
 
 
-def _pending_checks(a, current, rows, job):
-    transfer = job.get("handoff", {})
-    earlier = [c.copy() for c in transfer.get("checks", [])]
-    if earlier:
-        anchors = transfer["lines"]
-        unchanged = {r["id"] for r in rows if anchors.get(r["id"]) == _identity(r)}
-        for c in earlier:
-            if "machine" not in c:
-                _retain_lines(c, unchanged)
-    known = {r["id"]: r for r in rows}
+def _pending_checks(a, current, job, rows=None):
+    @cache
+    def snapshot(tag, version):
+        saved = preview_rows(a, version, tag)
+        links = _line_links(_anchors(saved), rows) if rows is not None else {}
+        return {r["id"]: r for r in saved}, links
+
     machine = {r["id"]: r for r in a.comparison()}
     candidates = scene_times(a.get("screen"))
     for c in current:
-        for field in ("legacy", "previous_lines", "machine"):
+        for field in ("legacy", "previous_lines", "machine", "line_frames", "basis"):
             c.pop(field, None)
         c.update(round=job["tag"], owner=job["owner"])
         if "media" not in c:
@@ -161,47 +212,65 @@ def _pending_checks(a, current, rows, job):
         if not isinstance(span, bool) or (span and not target & {"lines", "scenes"}):
             raise ValueError("range 仅用于连续编号")
         if "lines" in c:
-            keys = c["lines"]
+            keys = c.pop("lines")
             if not isinstance(keys, list) or not keys:
                 raise ValueError("请给出实际查看的字幕编号 lines")
-            source = machine if str(keys[0]).startswith("M") else known
+            source = machine
+            if not str(keys[0]).startswith("M"):
+                source, _ = snapshot(job["tag"], str(c.get("preview")))
             keys = expand_ids(list(source), keys, span)
-            c["machine" if source is machine else "lines"] = keys
+            if source is machine:
+                c["machine"] = keys
+                c["basis"] = job["basis"]
+            else:
+                c["lines"] = keys
+            c["line_frames"] = [frame_time(source[k]) for k in keys]
             c.setdefault("t", min(source[k]["t"] for k in keys))
             c.setdefault("end", max(source[k]["end"] for k in keys))
         if "scenes" in c:
-            c["scenes"] = expand_ids(list(candidates), c["scenes"], span)
-            c["frames"] = [t for key in c["scenes"] for t in candidates[key]]
+            keys = expand_ids(list(candidates), c["scenes"], span)
+            c["basis"] = job["basis"]
+            c["scenes"] = {k: candidates[k] for k in keys}
+            c["frames"] = [t for group in c["scenes"].values() for t in group]
         if not target and "t" in c and c["t"] == c.get("end", c["t"]):
             c["frames"] = [c["t"]]
         if "frames" in c:
             t, end = _frame_bounds(c["frames"], a.state["duration"])
             c.setdefault("t", t)
             c.setdefault("end", end)
-    checks = earlier + current
+    transfer = job.get("handoff", {})
+    checks = [c.copy() for c in transfer.get("checks", [])] + current
+    if rows is None:
+        return checks
+    for c in checks:
+        if "lines" not in c or "machine" in c:
+            continue
+        if "preview" in c:
+            _, links = snapshot(c["round"], c["preview"])
+        else:
+            links = _line_links(transfer["lines"], rows)
+        _retain_lines(c, links)
     _link_machine(checks, rows, machine)
     return checks
 
 
-def handoff_checks(a, current, rows, job):
-    checks = _pending_checks(a, current, rows, job)
+def handoff_checks(a, current, job):
+    checks = _pending_checks(a, current, job)
     for c in checks:
         validate_check(c, a.state["duration"])
-    # 机器行随校准重新关联。预览底本的编号可能重排，还需核对实际字幕与时段。
-    keys = {k for c in checks if "machine" not in c for k in c.get("lines", [])}
     return {
+        **job.get("handoff", {}),
         "owner": job["owner"],
         "round": job["tag"],
         "checks": checks,
-        "lines": {r["id"]: _identity(r) for r in rows if r["id"] in keys},
     }
 
 
 def prepare_checks(a, record, prior, rows, job):
     old = {r["id"]: r for r in a.reference() or []}
     checks = _inherit(record, prior, rows, old)
-    record["check_version"] = 2
-    record["checks"] = checks + _pending_checks(a, record["checks"], rows, job)
+    record["check_version"] = 3
+    record["checks"] = checks + _pending_checks(a, record["checks"], job, rows)
 
 
 def intervals(checks, kind):
@@ -217,14 +286,25 @@ def intervals(checks, kind):
     return spans
 
 
-def coverage(record, rows, duration=None, audio=True, *, preview=False):
+def coverage(record, rows, duration=None, audio=True, *, preview=False, screen=None):
     checks = record["checks"]
     old = "check_version" not in record
     legacy = intervals([c for c in checks if old or c.get("legacy")], "画面")
     recent = [c for c in checks if not old and not c.get("legacy")]
-    screen = intervals(recent, "画面")
     frames = {t for c in recent for t in c.get("frames", [])}
-    scenes = {k for c in recent for k in c.get("scenes", [])}
+    groups = set()
+    candidates = scene_times(screen or {})
+    for c in recent:
+        if not (scenes := c.get("scenes")):
+            continue
+        if isinstance(scenes, dict):
+            groups.update(map(tuple, scenes.values()))
+        elif len(scenes) == 1:
+            groups.add(tuple(c["frames"]))
+        elif set(scenes) <= candidates.keys() and c["frames"] == [
+            t for k in scenes for t in candidates[k]
+        ]:
+            groups.update(tuple(candidates[k]) for k in scenes)
     viewed = {k for c in checks if "画面" in c["media"] for k in c.get("lines", [])}
     required = [r for r in rows if r["kind"] not in ("纯口播", "原声补录")]
     full = record.get("mode") == "全量"
@@ -264,8 +344,9 @@ def coverage(record, rows, duration=None, audio=True, *, preview=False):
         "missing": missing,
         "heard": heard,
         "unheard": unheard,
-        "scenes": sorted(scenes),
+        "scenes": [k for k, times in candidates.items() if tuple(times) in groups],
+        "scene_count": len(groups),
         "frames": sorted(frames),
-        "screen": screen,
+        "screen": intervals(recent, "画面"),
         "legacy": legacy,
     }
