@@ -1200,6 +1200,14 @@ kbd {
   background: var(--mint);
   color: var(--strong);
 }
+.capTab td {
+  vertical-align: top;
+}
+.capTab s,
+.paragraph s {
+  text-decoration-color: var(--red);
+  text-decoration-thickness: 2px;
+}
 .paragraph.cite {
   border-left: 3px solid #bed3c9;
   padding-left: 1em;

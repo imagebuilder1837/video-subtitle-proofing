@@ -5,12 +5,26 @@ from urllib.parse import unquote
 
 import calibration
 import positioning
-from alignment import norm
+from alignment import changes, norm
+from checks import coverage, handoff_checks, prepare_checks, validate_check
 from manuscript import parse
-from workspace import CHANNELS, inside, load, read, save, sha, signature
+from workspace import (
+    CHANNELS,
+    Article,
+    BusyError,
+    article_id,
+    inside,
+    load,
+    read,
+    save,
+    sha,
+    signature,
+)
 
 
 def materials(a):
+    if a.body_markers(load(a.project / "project.json")) != a.body_after:
+        raise ValueError(f"{a.id} 正文界标配置已改变，请重新读取项目")
     if a.pending():
         raise ValueError("请先运行 prepare，准备当前视频的校对材料")
     for name in CHANNELS:
@@ -19,7 +33,53 @@ def materials(a):
     return a.basis()
 
 
+def skip_reason(a, tools):
+    if not all(a.storage(name).is_file() for name in CHANNELS):
+        return "待处理"
+    state = a.status(tools)
+    if state["pending"]:
+        return "待处理"
+    if state["status"] not in ("待审稿", "待复核"):
+        return state["status"]
+
+
+def claim(project, numbers, owner, tools):
+    if not numbers or not owner.strip():
+        raise ValueError("请指定可领取的篇号和编辑者")
+    data = load(project / "project.json")
+    keys = dict.fromkeys(article_id(n, data["items"]) for n in numbers)
+    skipped, errors = {}, {}
+    for key in keys:
+        try:
+            a = Article(project, key, data)
+            # 扫描清单时给准备、提交和验收留出篇目锁。
+            if reason := skip_reason(a, tools):
+                skipped[key] = reason
+                continue
+            with a.guard():
+                a.state = a.get("state", {})
+                if reason := skip_reason(a, tools):
+                    skipped[key] = reason
+                    continue
+                work = begin(a, owner)
+                return {
+                    "id": key,
+                    "owner": owner,
+                    "round": work.name,
+                    "work": work,
+                    "skipped": skipped,
+                    "errors": errors,
+                }
+        except BusyError:
+            skipped[key] = "占用"
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            errors[key] = str(exc)
+    return {"id": None, "skipped": skipped, "errors": errors}
+
+
 def begin(a, owner):
+    if not owner.strip():
+        raise ValueError("请填写本篇的编辑者标识")
     basis = materials(a)
     if a.get("session"):
         raise ValueError("篇目已被领取，请查看 session.json 中的编辑者和工作目录")
@@ -33,60 +93,50 @@ def begin(a, owner):
         if "draft" in a.item
         else "\n".join(r["text"] for r in machine)
     )
-    tag = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    work = a.path / "工作" / tag
-    work.mkdir(parents=True)
-    save(work / "稿件.md", start)
-    save(
-        work / "记录.json",
-        {
-            "read": False,
-            "method": "按需核对",
-            "mode": "按疑点",
-            "checks": [],
-            "notes": prior.get("notes", []),
-            "open": [],
-        },
-    )
-    save(work / "校准.json", {"basis": basis, "changes": []})
     positioning.updated(a)
-    a.put(
-        "session", {"owner": owner, "tag": tag, "base": signature(text), "basis": basis}
-    )
+    job = {"owner": owner, "base": signature(text), "basis": basis}
+    cfg = {"basis": basis, "replace": {}, "changes": []}
+    record = {"mode": "按疑点", "notes": prior.get("notes", []), "open": []}
+    return start_round(a, job, start, cfg, record)
+
+
+def start_round(a, job, text, cfg, record):
+    job["tag"] = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    work = a.path / "工作" / job["tag"]
+    work.mkdir(parents=True)
+    save(work / "稿件.md", text)
+    save(work / "校准.json", cfg)
+    save(work / "记录.json", dict(record, read=False, method="按需核对", checks=[]))
+    a.put("session", job)
     return work
 
 
-def validate(record, duration):
-    if record.get("read") is not True or not record.get("method", "").strip():
+def validate(record, duration, *, preview=False):
+    if not preview and (
+        record.get("read") is not True or not record.get("method", "").strip()
+    ):
         raise ValueError("请在通读后填写检查方式及 read")
     if record.get("mode", "按疑点") not in ("按疑点", "全量"):
         raise ValueError("mode 取按疑点或全量")
-    if record.get("open"):
+    if record.get("open") and not preview:
         raise ValueError("尚有待解决的问题，工作稿已保留")
-    for group in ("notes", "checks"):
-        for row in record[group]:
-            if not 0 <= row["t"] <= row.get("end", row["t"]) <= duration + 0.1:
-                raise ValueError(f"请核对 {group} 的时间 {row}")
-            if group == "checks":
-                if not row.get("kind") or not row.get("result"):
-                    raise ValueError("检查记录需要填写 kind 和 result")
-                continue
-            if (
-                not row.get("type")
-                or not row.get("text")
-                and row["type"] not in ("分隔", "表格")
-            ):
-                raise ValueError("校订记录需要填写 type 和 text")
-            if row["type"] == "编者注" and not row.get("source"):
-                raise ValueError("编者注请附依据 source")
-            if row["type"] == "声画差异" and not all(
-                row.get(k) for k in ("screen", "voice", "adopted")
-            ):
-                raise ValueError(
-                    "声画差异请写明 screen、voice、adopted 和判断理由 text"
-                )
-            if row["type"] == "原声补录" and row.get("end", 0) <= row["t"]:
-                raise ValueError("补录需要独立的起止时间")
+    for row in record["notes"]:
+        if not 0 <= row["t"] <= row.get("end", row["t"]) <= duration + 0.1:
+            raise ValueError(f"请核对 notes 的时间 {row}")
+        if (
+            not row.get("type")
+            or not row.get("text")
+            and row["type"] not in ("分隔", "表格")
+        ):
+            raise ValueError("校订记录需要填写 type 和 text")
+        if row["type"] == "编者注" and not row.get("source"):
+            raise ValueError("编者注请附依据 source")
+        if row["type"] == "声画差异" and not all(
+            row.get(k) for k in ("screen", "voice", "adopted")
+        ):
+            raise ValueError("声画差异请写明 screen、voice、adopted 和判断理由 text")
+        if row["type"] == "原声补录" and row.get("end", 0) <= row["t"]:
+            raise ValueError("补录需要独立的起止时间")
 
 
 def images_present(doc, final):
@@ -96,87 +146,8 @@ def images_present(doc, final):
             raise FileNotFoundError(name)
 
 
-def intervals(checks, kind):
-    spans = []
-    for c in sorted(checks, key=lambda c: c["t"]):
-        if kind not in c["media"] or c.get("lines") and kind == "画面":
-            continue
-        start, end = c["t"], c.get("end", c["t"])
-        if spans and spans[-1][1] >= start:
-            spans[-1][1] = max(end, spans[-1][1])
-        else:
-            spans.append([start, end])
-    return spans
-
-
-def coverage(record, rows, duration=None, audio=True):
-    checks = record["checks"]
-    viewed = {key for c in checks if "画面" in c["media"] for key in c.get("lines", [])}
-    screen = intervals(checks, "画面")
-    heard = intervals(checks, "原声")
-    required = [r for r in rows if r["kind"] not in ("纯口播", "原声补录")]
-    missing = [
-        r["id"]
-        for r in required
-        if r["id"] not in viewed
-        and not any(t < r["end"] and end > r["t"] and end > t for t, end in screen)
-    ]
-    if duration is not None and record.get("mode") == "全量":
-        if missing:
-            raise ValueError(f"全量检查还需查看 {len(missing)} 行，起于 {missing[0]}")
-        if audio and (
-            len(heard) != 1 or heard[0][0] > 0 or heard[0][1] < duration - 0.001
-        ):
-            raise ValueError("全量检查需连续覆盖原声")
-    return {
-        "viewed": len(required) - len(missing),
-        "subtitles": len(required),
-        "heard": heard,
-    }
-
-
-def prepare_checks(record, prior, rows, tag):
-    known = {r["id"]: r for r in rows}
-    checks = []
-    for c in prior.get("checks", []):
-        if c.get("lines"):
-            kept = [k for k in c["lines"] if k in known]
-            if not kept:
-                if "原声" not in c["media"]:
-                    continue
-                c = dict(c, media=["原声"])
-                c.pop("lines")
-            else:
-                c = dict(c, lines=kept)
-        checks.append(c)
-    for c in record["checks"]:
-        c["round"] = tag
-        if "media" not in c:
-            c["media"] = [
-                key
-                for key, word in (("画面", "看图"), ("原声", "听音"))
-                if word in c["kind"]
-            ]
-        if not c["media"] or set(c["media"]) - {"画面", "原声"}:
-            raise ValueError("请在 media 指明实际检查的画面或原声")
-        if c.get("lines"):
-            keys = c["lines"]
-            if len(keys) == 2 and c.get("range"):
-                order = list(known)
-                keys = order[order.index(keys[0]) : order.index(keys[1]) + 1]
-            c["lines"] = keys
-            if not keys or set(keys) - known.keys():
-                raise ValueError("请按预览结果核对检查范围的字幕编号")
-            if "原声" in c["media"] and not {"t", "end"} <= c.keys():
-                raise ValueError("听音请提供实际起止时间")
-            c.setdefault("t", known[keys[0]]["t"])
-            c.setdefault("end", known[keys[-1]]["end"])
-        checks.append(c)
-    record["checks"] = checks
-
-
-def check_records(a, record, ref, data):
-    validate(record, a.state["duration"])
+def check_records(a, record, ref, data, *, preview=False):
+    validate(record, a.state["duration"], preview=preview)
     images_present(data["doc"], a.final)
     rows = ref["rows"]
     by_id = {r["id"]: r for r in rows}
@@ -202,31 +173,49 @@ def check_records(a, record, ref, data):
             raise ValueError(f"请核对补录 {n['ref']}")
     if len(set(keys)) != len(keys) or set(keys).intersection(ref["history"]):
         raise ValueError("请核对重复或已停用的编号")
-    for c in record["checks"]:
-        if set(c.get("lines", [])) - by_id.keys():
-            raise ValueError("检查范围缺少对应字幕")
+    for i, c in enumerate(record["checks"], 1):
+        try:
+            validate_check(c, a.state["duration"])
+            if unknown := set(c.get("lines", [])) - by_id.keys():
+                raise ValueError(f"检查范围缺少对应字幕 {sorted(unknown)}")
+        except ValueError as exc:
+            raise ValueError(f"第 {i} 条检查记录：{exc}") from exc
     scope = coverage(
-        record, rows, a.state["duration"], a.get("audio").get("source") != "无音轨"
+        record,
+        rows,
+        a.state["duration"],
+        a.get("audio").get("source") != "无音轨",
+        preview=preview,
     )
     supplements = {
         key for n in record["notes"] if n["type"] == "原声补录" for key in n["lines"]
     }
-    for row in rows:
-        if row["kind"] == "原声补录" and row["text"] and row["id"] not in supplements:
-            raise ValueError(f"{row['id']} 请单列原声补录或校准来源")
-    for n in record["notes"]:
-        if n["type"] == "原声补录" and not any(
-            t <= n["t"] and end >= n["end"] for t, end in scope["heard"]
-        ):
-            raise ValueError(f"请记录补录 {n['ref']} 的实际回听范围")
+    scope["unlinked_supplements"] = [
+        r["id"]
+        for r in rows
+        if r["kind"] == "原声补录" and r["text"] and r["id"] not in supplements
+    ]
+    scope["missing_supplements"] = [
+        n["ref"]
+        for n in record["notes"]
+        if n["type"] == "原声补录"
+        and not any(t <= n["t"] and end >= n["end"] for t, end in scope["heard"])
+    ]
+    if not preview:
+        if keys := scope["unlinked_supplements"]:
+            raise ValueError(f"{keys[0]} 请单列原声补录或校准来源")
+        if keys := scope["missing_supplements"]:
+            raise ValueError(f"请记录补录 {keys[0]} 的实际回听范围")
     return scope
 
 
-def verify(a, tools):
+def verify(a, tools, *, full=False):
     state = a.status(tools)
     if state["status"] != "已校对" or state["pending"]:
         raise ValueError(state)
     record = a.get("review")
+    if full and record.get("mode") != "全量":
+        raise ValueError(f"{a.id} 本次要求全量检查，请核对审校范围")
     ref = a.get("reference")
     if not ref or sha(a.video) != record["video"] or ref["video"] != record["video"]:
         raise ValueError("原片或校对底本有变动")
@@ -241,6 +230,10 @@ def verify(a, tools):
     weak = positioning.validate(a, data, a.markdown(), record["notes"])
     scope = check_records(a, record, ref, data)
     return {
+        "owner": record.get("owner"),
+        "round": record.get("round"),
+        "mode": record.get("mode", "按疑点"),
+        "method": record["method"],
         "rows": len(data["rows"]),
         "low_confidence": weak,
         "coverage": scope,
@@ -259,6 +252,7 @@ def submit(a, job):
     materials(a)
     if (
         record.get("draft") != a.state["files"].get("draft", {}).get("sha")
+        or record.get("body_after", {}) != a.body_after
         or record["results"] != a.state["results"]
         or record["sources"] != a.sources()
     ):
@@ -273,41 +267,116 @@ def submit(a, job):
     return a.final
 
 
-def complete(a, owner, shelve=False, preview=False):
+def position_changes(previous, rows):
+    def locations(records):
+        return {r["id"]: {k: r[k] for k in ("t", "end", "text")} for r in records}
+
+    before, after = locations(previous), locations(rows)
+    return {
+        key: {"from": before.get(key), "to": after.get(key)}
+        for key in before | after
+        if before.get(key) != after.get(key)
+    }
+
+
+def session(a, owner):
     job = a.get("session")
     if not job or job["owner"] != owner:
         raise ValueError("请核对本篇 session.json 中的编辑者")
+    return job
+
+
+def check_inputs(a, job, cfg):
+    if materials(a) != job["basis"] or cfg["basis"] != job["basis"]:
+        raise ValueError("素材或底本发生变化，请搁置并重新领取")
+    if signature(a.markdown()) != job["base"]:
+        raise ValueError("编辑期间成稿被修改，已保留两个版本")
+
+
+def corrections(cfg):
+    replacements = cfg.get("replace", {})
+    if not isinstance(replacements, dict) or not all(
+        isinstance(s, str) and s.strip() for s in replacements.values()
+    ):
+        raise ValueError("请用 replace 提供编号和对应的画面文字，删除行用 changes")
+    return [
+        {"from": [key], "to": [{"source": source, "text": source}]}
+        for key, source in replacements.items()
+    ] + cfg["changes"]
+
+
+def handoff(a, owner, successor):
+    job = session(a, owner)
+    if "commit" in job:
+        raise ValueError("上次提交中断，请用 finish 继续")
+    if not successor.strip() or successor == owner:
+        raise ValueError("请填写新编辑者的独立标识")
+    text, cfg, record = a.work_inputs(job)
+    check_inputs(a, job, cfg)
+    rows = []
+    if job.get("handoff", {}).get("lines") or any(
+        str(k).startswith("L") for c in record["checks"] for k in c.get("lines", [])
+    ):
+        ids = calibration.Numbers(a.id, a.get("reference", {}), a.get("review", {}))
+        rows = calibration.calibrate(a, parse(a.body(text)), corrections(cfg), ids)
+    transfer = handoff_checks(a, record["checks"], rows, job)
+    next_job = {
+        "owner": successor,
+        "base": job["base"],
+        "basis": job["basis"],
+        "handoff": transfer,
+    }
+    return start_round(a, next_job, text, cfg, record)
+
+
+def complete(a, owner, shelve=False, preview=False, *, ready=False, accept=None):
+    if accept is not None:
+        job = a.get("session", {})
+        if (
+            owner is not None
+            or preview
+            or ready
+            or shelve
+            or "ready" not in job
+            or job["tag"] != accept
+        ):
+            raise ValueError("请核对待提交的轮次，按交接记录执行 finish --accept")
+        owner = job["owner"]
+    else:
+        job = session(a, owner)
     work = inside(a.path / "工作", job["tag"])
     if "commit" in job:
-        if shelve or preview:
+        if shelve or preview or ready:
             raise ValueError("上次提交中断，请用 finish 继续")
         return submit(a, job)
     if shelve:
         a.storage("session").unlink()
         return work
-    cfg = load(work / "校准.json")
-    if materials(a) != job["basis"] or cfg["basis"] != job["basis"]:
-        raise ValueError("素材或底本发生变化，请搁置并重新领取")
-    if signature(a.markdown()) != job["base"]:
-        raise ValueError("编辑期间成稿被修改，已保留两个版本")
-    text = read(work / "稿件.md")
+    text, cfg, record = a.work_inputs(job)
+    check_inputs(a, job, cfg)
     if not text.strip():
         raise ValueError("工作稿为空")
-    record = load(work / "记录.json")
+    body = a.body(text)
+    stamp = a.work_signature(text, cfg, record)
+    if "ready" in job and not (ready or preview) and job["ready"] != stamp:
+        raise ValueError("交接后正文、校准或检查记录已改变，请负责人重新确认")
     prior = a.get("review", {})
     old = a.get("reference", {})
     video = a.state["files"]["video"]["sha"]
     ids = calibration.Numbers(a.id, old, prior)
-    rows = calibration.calibrate(a, parse(text), cfg["changes"], ids)
+    patches = corrections(cfg)
+    rows = calibration.calibrate(a, parse(body), patches, ids)
     if prior.get("video") != video:
         for key in ids.old:
             ids.retire(key, [])
         prior = {}
-    prepare_checks(record, prior, rows, job["tag"])
-    validate(record, a.state["duration"])
+    prepare_checks(a, record, prior, rows, job)
+    validate(record, a.state["duration"], preview=preview)
     calibration.link(record["notes"], rows, ids)
     record.update(
         text=text,
+        body_after=a.body_after,
+        draft_body=signature(a.draft_body()),
         basis=job["basis"],
         owner=owner,
         video=video,
@@ -325,14 +394,47 @@ def complete(a, owner, shelve=False, preview=False):
     ref = {"video": video, "rows": rows, "history": ids.history}
     data = positioning.build(a, text, record["notes"], source=rows)
     weak = positioning.validate(a, data, text, record["notes"], rows)
-    scope = check_records(a, record, ref, data)
+    scope = check_records(a, record, ref, data, preview=preview)
     if preview:
         path = work / "预览.json"
-        save(path, {"reference": ref, "index": data, "review": record})
+        before = a.body(a.markdown()) if a.final.is_file() else a.draft_body()
+        delta = changes(before.splitlines(), body.splitlines())
+        moved = position_changes(old["rows"], rows) if old else {}
+        save(
+            path,
+            {
+                "reference": ref,
+                "index": data,
+                "review": record,
+                "changes": delta,
+                "positions": moved,
+                "calibration": patches,
+                "coverage": scope,
+            },
+        )
         return {
             "file": path,
+            "read": record.get("read") is True,
+            "open": record.get("open", []),
+            "changes": len(delta),
+            "positions": len(moved),
+            "calibrations": len(patches),
             "rows": len(rows),
             "low_confidence": weak,
+            "coverage": scope,
+        }
+    check_inputs(a, job, cfg)
+    current = a.work_inputs(job)
+    if current[0] != text or a.work_signature(*current) != stamp:
+        raise ValueError("核验期间工作稿有变动，请核对后重试")
+    if ready:
+        job["ready"] = stamp
+        a.put("session", job)
+        return {
+            "state": "待提交",
+            "owner": owner,
+            "round": job["tag"],
+            "mode": record.get("mode", "按疑点"),
             "coverage": scope,
         }
     if a.storage("review").exists():
@@ -341,8 +443,6 @@ def complete(a, owner, shelve=False, preview=False):
         save(work / "上次底本.json", old)
     if a.final.exists():
         save(work / "编辑前.md", a.markdown())
-    if signature(a.markdown()) != job["base"] or materials(a) != job["basis"]:
-        raise ValueError("成稿或材料有新修改，工作稿已保留")
     job["commit"] = [record, ref]
     a.put("session", job)
     return submit(a, job)

@@ -7,7 +7,7 @@ from rapidfuzz.distance import Levenshtein
 
 from alignment import norm, plain
 from positioning import align, find_span, word_offsets
-from workspace import read
+from workspace import signature
 
 TYPES = {"声画差异": "D", "编者注": "N", "原声补录": "S"}
 
@@ -74,7 +74,16 @@ def automatic(row):
 
 def calibrate(a, doc, changes, ids):
     machine = {r["id"]: r for r in a.comparison()}
-    base = a.reference() or [automatic(r) for r in machine.values()]
+    base = a.reference()
+    if not base:
+        base = [automatic(r) for r in machine.values()]
+    elif a.get("review", {}).get("results") != a.state["results"]:
+        matches = defaultdict(list)
+        for key, m in machine.items():
+            matches[m["t"], m["end"], m["text"]].append(key)
+        for r in base:
+            keys = matches.get((r["t"], r["end"], r.get("source") or r["text"]), [])
+            r["machine"] = keys if r.get("machine") and len(keys) == 1 else []
     positions = {r["id"]: i for i, r in enumerate(base)}
     patches = {}
     added = []
@@ -86,7 +95,7 @@ def calibrate(a, doc, changes, ids):
         if not names:
             if any("t" not in v or "end" not in v for v in targets):
                 raise ValueError("新增定位请填写 t 和 end")
-            added.extend(dict(v, calibrated=True) for v in targets)
+            added.extend(dict(v, calibrated=True, machine=[]) for v in targets)
             continue
         pos = positions[names[0]]
         if [r["id"] for r in base[pos : pos + len(names)]] != names:
@@ -96,6 +105,9 @@ def calibrate(a, doc, changes, ids):
                 raise ValueError(f"重复校准 {key}")
             patches[key] = []
         source = base[pos : pos + len(names)]
+        origins = []
+        if all(r.get("machine") for r in source):
+            origins = list(dict.fromkeys(k for r in source for k in r["machine"]))
         template = {
             "t": source[0]["t"],
             "end": source[-1]["end"],
@@ -109,7 +121,7 @@ def calibrate(a, doc, changes, ids):
         if len(targets) > 1 and any("t" not in v or "end" not in v for v in targets):
             raise ValueError("拆分后每条都需给出时间")
         for v in targets:
-            item = dict(template | v, calibrated=True)
+            item = dict(template | v, calibrated=True, machine=origins)
             if len(names) == len(targets) == 1:
                 item["id"] = names[0]
             else:
@@ -125,21 +137,13 @@ def calibrate(a, doc, changes, ids):
     ):
         raise ValueError("校准后时间顺序有误")
     rows.sort(key=lambda r: r["t"])
-    version_changed = (
-        bool(a.reference()) and a.get("review", {}).get("results") != a.state["results"]
-    )
     for r in rows:
         if "id" not in r or r["id"].startswith("M"):
             r["id"] = ids.issue("L")
         r.setdefault("source", "")
         r.setdefault("kind", "原声补录" if not r["source"] else "底部字幕")
         r.setdefault("text", r.get("quote") or r["source"])
-        if "machine" not in r or version_changed and "span" in r:
-            r["machine"] = [
-                key
-                for key, m in machine.items()
-                if m["t"] < r["end"] and m["end"] > r["t"]
-            ]
+        r.setdefault("machine", [])
         if set(r["machine"]) - machine.keys():
             raise ValueError(f"请核对机器编号 {r['machine']}")
     for r, hit in zip(rows, align(rows, doc["paras"])):
@@ -235,9 +239,15 @@ def revisions(a, rows, ids, prior):
             ids.retire(r["id"], [])
         return []
     text = "".join(r["text"] for r in rows)
-    draft = plain(read(a.file("draft")))
-    same = prior.get("draft") == a.state["files"]["draft"]["sha"]
-    original = plain(prior["text"]) if same else ""
+    source = a.draft_body()
+    draft = plain(source)
+    same = (
+        prior["draft_body"] == signature(source)
+        if "draft_body" in prior
+        else prior.get("draft") == a.state["files"]["draft"]["sha"]
+        and "draft" not in a.body_after
+    )
+    original = plain(a.reviewed_body(prior)) if same else ""
     stable = []
     if same:
         for tag, i, j, k, l in Levenshtein.opcodes(original, text):

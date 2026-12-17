@@ -1,5 +1,6 @@
 """工作台、项目和按篇持久化的处理结果。"""
 
+import errno
 import hashlib
 import json
 import os
@@ -89,6 +90,10 @@ def init(name):
     return project
 
 
+class BusyError(RuntimeError):
+    """已有操作持有文件锁。"""
+
+
 @contextmanager
 def lock(path, wait=False):
     """操作系统在进程退出时释放文件锁，锁文件始终留在原处。"""
@@ -110,9 +115,11 @@ def lock(path, wait=False):
             try:
                 acquire()
                 break
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
                 if not wait:
-                    raise RuntimeError(f"已有任务正在操作 {path}") from None
+                    raise BusyError(f"已有任务正在操作 {path}") from None
                 time.sleep(0.5)
         yield
 
@@ -204,19 +211,22 @@ def fingerprint(path, previous=None):
     return {"mark": mark, "sha": sha(path)}
 
 
+def article_id(number, items):
+    number = str(number)
+    key = number.zfill(3)
+    if not number.isascii() or not number.isdecimal() or key not in items:
+        raise ValueError(f"请核对篇号 {number}")
+    return key
+
+
 class Article:
     def __init__(self, project, number, data=None):
         self.project = project
-        self.id = str(number).zfill(3)
         data = data or load(project / "project.json")
-        if (
-            not self.id.isascii()
-            or not self.id.isdecimal()
-            or self.id not in data["items"]
-        ):
-            raise ValueError(f"请核对篇号 {number}")
+        self.id = article_id(number, data["items"])
         self.item = data["items"][self.id]
         self.options = data.get("vision", {}) | self.item.get("vision", {})
+        self.body_after = self.body_markers(data)
         self.language = self.item.get("language", data.get("language", "zh"))
         self.path = inside(project, f"审校/{self.id}")
         self.cache = inside(ROOT / ".cache", f"{project.name}/{self.id}")
@@ -227,6 +237,17 @@ class Article:
     def file(self, key):
         return inside(self.project, self.item[key])
 
+    def body_markers(self, data):
+        markers = {}
+        for level in (data, data["items"][self.id]):
+            config = level.get("body_after", {})
+            if not isinstance(config, dict) or config.keys() - {"draft", "final"}:
+                raise ValueError(
+                    f"{self.id} 请用 body_after 的 draft、final 项指定正文界标"
+                )
+            markers.update(config)
+        return markers
+
     def storage(self, name):
         if name in CHANNELS:
             return inside(self.project, f"{CHANNELS[name]}/{self.id}.json")
@@ -234,8 +255,10 @@ class Article:
         return folder / (name + ".json")
 
     def get(self, name, default=None):
-        path = self.storage(name)
-        return load(path) if path.exists() else default
+        try:
+            return load(self.storage(name))
+        except FileNotFoundError:
+            return default
 
     def put(self, name, value):
         save(self.storage(name), value)
@@ -313,26 +336,33 @@ class Article:
         ]
 
     def basis(self):
-        return signature(
-            [
-                self.state["sources"],
-                self.state["results"],
-                self.state["files"].get("draft", {}).get("sha"),
-                self.get("reference"),
-                self.get("review"),
-            ]
-        )
+        inputs = [
+            self.state["sources"],
+            self.state["results"],
+            self.state["files"].get("draft", {}).get("sha"),
+            self.get("reference"),
+            self.get("review"),
+        ]
+        # 全文项目沿用已有会话的签名。
+        if self.body_after:
+            inputs.append(self.body_after)
+        return signature(inputs)
 
     def comparison(self, force=False, processed=None):
         from alignment import compare
 
-        basis = signature([2, self.state["results"], self.state["files"].get("draft")])
+        basis = signature(
+            [
+                self.state["results"],
+                self.state["files"].get("draft"),
+                self.body_after.get("draft"),
+            ]
+        )
         cached = None if force else self.get("compare")
         if cached and cached["basis"] == basis:
             return cached["rows"]
         audio, screen = self.get("audio"), self.get("screen")
-        draft = read(self.file("draft")) if "draft" in self.item else ""
-        rows = compare(screen["rows"], audio["rows"], draft)
+        rows = compare(screen["rows"], audio["rows"], self.draft_body())
         self.put("compare", {"basis": basis, "rows": rows})
         if processed is not None:
             processed.append("compare")
@@ -388,6 +418,38 @@ class Article:
     def markdown(self):
         return read(self.final) if self.final.is_file() else ""
 
+    def body(self, text, role="final", *, after=None):
+        markers = self.body_after if after is None else after
+        if role not in markers:
+            return text
+        marker = markers[role]
+        if not isinstance(marker, str) or not marker.strip() or text.count(marker) != 1:
+            raise ValueError(f"{self.id} 请核对 {role} 的正文界标，应为唯一的非空文本")
+        body = text.partition(marker)[2]
+        if not body.strip():
+            raise ValueError(f"{self.id} {role} 界标后的正文为空")
+        return body
+
+    def draft_body(self):
+        return (
+            self.body(read(self.file("draft")), "draft") if "draft" in self.item else ""
+        )
+
+    def reviewed_body(self, record):
+        return self.body(record["text"], after=record.get("body_after", {}))
+
+    def work_inputs(self, job):
+        work = inside(self.path / "工作", job["tag"])
+        return (
+            read(work / "稿件.md"),
+            load(work / "校准.json"),
+            load(work / "记录.json"),
+        )
+
+    def work_signature(self, text, cfg, record):
+        # 项目可在轮到发布时填写正文范围外的信息。
+        return signature([self.body(text), cfg, record])
+
     def status(self, tools):
         todo = self.pending()
         expected = self.signals(tools)
@@ -419,15 +481,41 @@ class Article:
             notices.append("导入材料内容相同，可能同源")
         if self.get("audio", {}).get("outside"):
             notices.append("片外转写待辨")
-        active = (self.path / "session.json").exists()
+        active = self.get("session", {})
         text = self.markdown()
-        if active:
+        body = self.body(text) if self.final.is_file() else ""
+        old_scope = (approved or {}).get("body_after", {})
+        draft = (
+            self.draft_body()
+            if "draft" in self.body_after or "draft" in old_scope
+            else ""
+        )
+        draft_changed = (
+            approved
+            and old_scope.get("draft") != self.body_after.get("draft")
+            and approved.get("draft_body") != signature(draft)
+        )
+        if "commit" in active:
+            phase = "提交中"
+        elif "ready" in active:
+            phase = "校对中"
+            if (
+                not todo
+                and signature(text) == active["base"]
+                and self.basis() == active["basis"]
+                and self.work_signature(*self.work_inputs(active)) == active["ready"]
+            ):
+                phase = "待提交"
+            else:
+                notices.append("交接后稿件或材料有变化，请负责人复核")
+        elif active:
             phase = "校对中"
         elif not text:
             phase = "待审稿" if not todo else "待处理"
         elif (
             not approved
-            or approved.get("text") != text
+            or self.reviewed_body(approved) != body
+            or draft_changed
             or approved["video"] != files["video"]["sha"]
         ):
             phase = "待复核"
@@ -435,7 +523,9 @@ class Article:
             phase = "已校对"
         return {
             "id": self.id,
-            "title": self.final.stem,
+            "title": self.item.get("title") or self.final.stem,
+            "owner": active.get("owner"),
+            "round": active.get("tag") or (approved or {}).get("round"),
             "status": phase,
             "pending": todo,
             "updates": updates,
@@ -446,7 +536,7 @@ class Article:
 
 def articles(project, key=None):
     data = load(project / "project.json")
-    for n in [key] if key else data["items"]:
+    for n in [key] if key is not None else data["items"]:
         yield Article(project, n, data)
 
 

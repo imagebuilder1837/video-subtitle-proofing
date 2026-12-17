@@ -11,7 +11,7 @@ from alignment import changes, norm, partition, plain
 from manuscript import parse, structures
 from workspace import signature
 
-INDEX_VERSION = 3
+INDEX_VERSION = 6
 
 
 def find_span(text, quote, start=0, stop=None, left="", right=""):
@@ -194,14 +194,16 @@ def build(a, text, notes, current=None, source=None):
     if source is None:
         source = a.reference() or a.comparison()
     candidates = a.get("screen", {}).get("candidates", [])
+    body = a.body(text) if text or a.final.is_file() else ""
     basis = signature([INDEX_VERSION, source, notes, candidates])
-    if current and current["basis"] == basis and current["hash"] == signature(text):
+    digest = signature(body)
+    if current and current["basis"] == basis and current["hash"] == digest:
         return current
-    doc = parse(text)
+    doc = parse(body)
     rows = align(source, doc["paras"])
     titles = attach(doc, notes, candidates, rows)
     return {
-        "hash": signature(text),
+        "hash": digest,
         "basis": basis,
         "rows": rows,
         "titles": titles,
@@ -220,8 +222,10 @@ def indexed(a, refresh=False):
 
 
 def updated(a, refresh=False):
-    before = a.get("review", {}).get("text", "")
-    delta = changes(before.splitlines(), a.markdown().splitlines())
+    prior = a.get("review")
+    before = a.reviewed_body(prior) if prior else ""
+    current = a.body(a.markdown()) if a.final.is_file() else ""
+    delta = changes(before.splitlines(), current.splitlines())
     indexed(a, refresh)
     a.put("changes", {"body": delta, "materials": a.differences()})
     return delta
@@ -260,7 +264,7 @@ def validate(a, data, text, notes, source=None):
         for r in group:
             if not 0 <= r["t"] < duration or not r["t"] <= r["end"] <= duration + 0.1:
                 raise ValueError(f"定位越出原片范围 {r['t']}–{r['end']}")
-    doc = parse(text)
+    doc = parse(a.body(text))
     if rows != align(source, doc["paras"]) or "".join(doc["paras"]) != "".join(
         r["body"] for r in rows
     ):

@@ -69,9 +69,35 @@ def probe(video: Path, tools: dict) -> dict:
     )
 
 
-def clip(video: Path, tools: dict, start: float, end: float, dest: Path) -> None:
+def select_rows(rows, start, end, keys, doubts=False, is_range=False):
+    from checks import expand_ids
+
+    if not 0 <= start < end:
+        raise ValueError("查阅起止时间有误")
+    if keys or is_range:
+        ordered = list(dict.fromkeys(r["id"] for r in rows))
+        keys = set(expand_ids(ordered, keys, is_range))
+    return [
+        r
+        for r in rows
+        if (not keys or r["id"] in keys)
+        and (not doubts or r.get("flags"))
+        and r["t"] < end
+        and (r["end"] > start or r["t"] == start)
+    ]
+
+
+def timestamp(t):
+    return f"{t:.3f}" if t == round(t, 3) else str(t)
+
+
+def clip(
+    video: Path, tools: dict, start: float, end: float, dest: Path, speed: float = 1
+) -> None:
     if not 0 <= start < end < math.inf:
         raise ValueError("请指定有效的原声起止秒数")
+    if not 0.5 <= speed <= 2:
+        raise ValueError("听音速度应在 0.5 至 2 倍之间")
     if dest.exists() and video.samefile(dest):
         raise ValueError("请为原声片段选择独立的输出路径")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -82,13 +108,14 @@ def clip(video: Path, tools: dict, start: float, end: float, dest: Path) -> None
             "-abort_on",
             "empty_output",
             "-ss",
-            str(start),
+            f"{start:.6f}",
+            "-t",
+            f"{end - start:.6f}",
             "-i",
             video,
-            "-t",
-            str(end - start),
             "-map",
             "0:a:0",
+            *(["-af", f"atempo={speed}"] if speed != 1 else []),
             "-c:a",
             "libmp3lame",
             "-b:a",
@@ -96,6 +123,39 @@ def clip(video: Path, tools: dict, start: float, end: float, dest: Path) -> None
             audio,
         )
         audio.replace(dest)
+
+
+def clips(a, tools, duration, start, end, *, segment, overlap, speed):
+    if end is None:
+        if segment is None:
+            raise ValueError("请指定结束秒数或 --segment 分段秒数")
+        end = duration
+    if not 0 <= start < end <= duration + 0.1 or start >= duration:
+        raise ValueError("核对起止时间")
+    suffix = "" if speed == 1 else f"-{speed}x"
+
+    def extract(t, stop):
+        path = a.cache / "clips" / f"{timestamp(t)}-{timestamp(stop)}{suffix}.mp3"
+        clip(a.video, tools, t, stop, path, speed)
+        return path
+
+    if segment is None:
+        if overlap:
+            raise ValueError("重叠听音请指定 --segment")
+        return extract(start, end)
+    if not 0 <= overlap < segment < math.inf or round(segment - overlap, 6) == 0:
+        raise ValueError("分段秒数应为正，重叠秒数应非负且小于分段秒数")
+    end = min(end, duration)
+    result = []
+    t = start
+    while t < end:
+        stop = min(end, round(t + segment, 6))
+        path = extract(t, stop)
+        result.append({"t": t, "end": stop, "speed": speed, "file": path})
+        if stop == end:
+            break
+        t = round(start + len(result) * (segment - overlap), 6)
+    return result
 
 
 def _seconds(stamp: str) -> float:

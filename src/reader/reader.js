@@ -55,7 +55,7 @@
       : s;
   const label = (z) =>
     z.g
-      ? '<span class="tag ' + z.g + '">' + enc(z.kind) + "</span>"
+      ? '<span class="tag ' + enc(z.g) + '">' + enc(z.kind) + "</span>"
       : '<span class="tag">' + enc(z.kind) + "</span>";
   const supl = (z) =>
     z.ins || (z.add && z.kind !== "原声补录")
@@ -63,6 +63,10 @@
       : "";
   const lookup = (z) =>
     z.id[0] === "L" ? [z] : (z.lines || []).map((k) => rows.get(k));
+  for (const mode in modes) {
+    counts[mode] = nfmt(db[mode].length);
+    kinds[mode] = [...new Set(db[mode].map((z) => z.kind))];
+  }
   const groups = {
     D: [
       ["", "全部歧义"],
@@ -71,10 +75,8 @@
     ],
     L: [
       ["", "全部"],
-      ["底部字幕", "底部"],
-      ["整页引文", "整页引文"],
-      ["极短字幕", "极短"],
-      ["supp", "补录"],
+      ...kinds.L.map((kind) => ["source:" + kind, kind]),
+      ["supp", "含补录"],
       ["head", "章题和图表"],
       ["rel", "有声画记录"],
     ],
@@ -92,6 +94,7 @@
   };
   function matches(z, val) {
     if (!val) return true;
+    if (val.startsWith("source:")) return z.kind === val.slice(7);
     if (val === "supp") return !!(z.ins || z.add);
     if (val === "head") return !!z.headed;
     if (val === "rel") return z.refs.some((k) => k[0] === "D");
@@ -145,10 +148,6 @@
         .map(clean)
         .join(" ");
     }
-  }
-  for (const mode in modes) {
-    counts[mode] = nfmt(db[mode].length);
-    kinds[mode] = [...new Set(db[mode].map((z) => z.kind))];
   }
   const eps = db.meta
     .map((m) =>
@@ -258,13 +257,13 @@
       .map(
         ([v, s], j) =>
           '<button data-filter="' +
-          v +
+          enc(v) +
           '" class="' +
           (st.filter === v ? "on" : "") +
           '" aria-pressed="' +
           (st.filter === v) +
           '">' +
-          s +
+          enc(s) +
           "<i>" +
           nfmt(nums[j]) +
           "</i></button>",
@@ -707,6 +706,27 @@
       "</div>" +
       notes.join("");
   }
+  function formatted(plain, spans = [], start = 0, end = plain.length) {
+    const cuts = new Set([end]);
+    for (const [a, b] of spans) {
+      if (start < a && a < end) cuts.add(a);
+      if (start < b && b < end) cuts.add(b);
+    }
+    let html = "";
+    for (const stop of [...cuts].sort((a, b) => a - b)) {
+      let str = enc(plain.slice(start, stop).join(""));
+      for (const [a, b, tag] of spans)
+        if (
+          start >= a &&
+          stop <= b &&
+          ["strong", "em", "s", "code"].includes(tag)
+        )
+          str = "<" + tag + ">" + str + "</" + tag + ">";
+      html += str;
+      start = stop;
+    }
+    return html;
+  }
   function board(h) {
     const title = enc(h.name || (h.k === "table" ? "" : "分隔"));
     const controls = (h.images || [])
@@ -728,7 +748,12 @@
         const tag = j === 0 ? "th" : "td";
         return (
           "<tr>" +
-          r.map((s) => "<" + tag + ">" + enc(s) + "</" + tag + ">").join("") +
+          r
+            .map((s, col) => {
+              const cell = formatted(Array.from(s), h.spans?.[j + "," + col]);
+              return "<" + tag + ">" + cell + "</" + tag + ">";
+            })
+            .join("") +
           "</tr>"
         );
       })
@@ -771,22 +796,12 @@
       if (!notes.has(a.at)) notes.set(a.at, []);
       notes.get(a.at).push(a);
     }
-    const spans = g.spans || [];
-    const cuts = Array.from(
-      new Set([...notes.keys(), ...spans.flatMap((s) => s.slice(0, 2))]),
-    ).sort((a, b) => a - b);
+    const cuts = [...notes.keys()].sort((a, b) => a - b);
     for (const v of block) {
       const end = x + Array.from(v.body).length;
       if (end === x) continue;
       for (const stop of [...cuts.filter((c) => c > x && c < end), end]) {
-        let str = enc(plain.slice(x, stop).join(""));
-        for (const [a, b, tag] of spans)
-          if (
-            x >= a &&
-            stop <= b &&
-            ["strong", "em", "s", "code"].includes(tag)
-          )
-            str = "<" + tag + ">" + str + "</" + tag + ">";
+        const str = formatted(plain, g.spans, x, stop);
         body +=
           '<a class="part' +
           (here.has(v.id) ? " current" : "") +
@@ -1304,15 +1319,29 @@
     const first = Math.min(z.t, ...cards.map((x) => x.t)),
       last = Math.max(z.end, ...cards.map((x) => x.end));
     const voice = cards.every((c) => c.kind === "纯口播");
-    const relevant = m.checks.filter((c) =>
-      c.lines
-        ? cards.some((r) => c.lines.includes(r.id))
-        : c.t < last && ((c.end ?? c.t) > first || c.t === first),
-    );
-    const covers = [...new Set(relevant.flatMap((c) => c.media))];
+    const covers = new Set();
+    const relevant = m.checks.filter((c) => {
+      const overlaps = c.t < last && ((c.end ?? c.t) > first || c.t === first);
+      const reasons = [];
+      if (c.media.includes("画面")) {
+        if (c.lines) {
+          if (cards.some((r) => c.lines.includes(r.id)))
+            reasons.push("字幕核看");
+        } else if (c.frames?.length) {
+          if (c.frames.some((t) => first <= t && t < last))
+            reasons.push("场景核查");
+        } else if (overlaps) {
+          reasons.push(
+            !m.check_version || c.legacy ? "历史画面时段" : "场景核查",
+          );
+        }
+      }
+      if (c.media.includes("原声") && overlaps) reasons.push("原声听校");
+      for (const reason of reasons) covers.add(reason);
+      return reasons.length > 0;
+    });
     const events = [
-      covers.includes("画面") ? "已回看画面" : "",
-      covers.includes("原声") ? "已回听原声" : "",
+      ...covers,
       cards.every((c) => c.calibrated)
         ? "已校准定位"
         : cards.some((c) => c.calibrated)
@@ -1331,7 +1360,8 @@
         .map(
           (c) =>
             "<div>" +
-            enc(c.round === m.round ? "确认轮" : "历史检查") +
+            (c.round && c.round === m.round && !c.legacy ? "确认轮" : "历史检查") +
+            (c.owner ? " · " + enc(c.owner) : "") +
             "　" +
             enc(c.kind) +
             "　" +

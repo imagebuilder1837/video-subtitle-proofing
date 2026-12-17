@@ -100,7 +100,11 @@ def parse(text):
             images.extend(x["url"] for x in pics)
             heads.extend(pics)
             if table:
-                table["grid"][-1].append(raw)
+                grid = table["grid"]
+                if spans:
+                    cell = f"{len(grid) - 1},{len(grid[-1])}"
+                    table.setdefault("spans", {})[cell] = spans
+                grid[-1].append(raw)
             elif tokens[i - 1].type == "heading_open":
                 heads.append({"k": tokens[i - 1].tag, "name": raw})
             elif (

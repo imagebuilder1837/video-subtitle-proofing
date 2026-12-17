@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -37,12 +38,15 @@ def parser():
         ("probe", "列出媒体轨道"),
         ("status", "查看状态"),
         ("prepare", "生成或复用机器材料"),
+        ("claim", "从指定篇号中依次尝试，领取一篇就绪稿件"),
         ("begin", "领取校对工作稿"),
+        ("handoff", "将工作稿与实际检查依据交给下一位编辑者"),
         ("finish", "核验并提交工作稿"),
         ("shelve", "保留工作稿并让出篇目"),
         ("export", "导出一路机器稿为 SRT"),
         ("sync", "识别手工改稿并更新定位"),
         ("find", "从正文定位原片"),
+        ("compare", "按机器行查看画面稿、音频稿与草稿"),
         ("sheet", "批量查看字幕条或场景拼图"),
         ("frame", "截取高清画面"),
         ("clip", "提取原声片段"),
@@ -73,6 +77,10 @@ def parser():
             )
         if name in ("init", "add", "summary", "report"):
             continue
+        if name == "claim":
+            sub.add_argument("ids", nargs="+", help="按优先级排列的篇号")
+            sub.add_argument("--owner", required=True)
+            continue
         if name in (
             "status",
             "prepare",
@@ -91,26 +99,51 @@ def parser():
             sub.add_argument(
                 "--force", action="store_true", help="重新生成选定的机器结果"
             )
-        if name in ("begin", "finish", "shelve"):
+        if name in ("begin", "handoff", "shelve"):
             sub.add_argument("--owner", required=True)
+        if name == "handoff":
+            sub.add_argument("--to", required=True, help="新编辑者标识")
+        if name == "verify":
+            sub.add_argument("--full", action="store_true", help="要求全量检查")
         if name == "export":
             sub.add_argument("channel", choices=CHANNELS)
         if name == "sync":
             sub.add_argument("--rebuild", action="store_true")
         if name == "find":
             sub.add_argument("query")
-        if name in ("frame", "clip"):
-            sub.add_argument("start", type=float)
-            if name == "clip":
-                sub.add_argument("end", type=float)
+        if name == "frame":
+            sub.add_argument("times", type=float, nargs="*", help="一个或多个取帧秒数")
+        if name == "clip":
+            sub.add_argument("start", type=float, nargs="?", default=0)
+            sub.add_argument("end", type=float, nargs="?", help="分段时默认到片尾")
+            sub.add_argument("--segment", type=float, help="按原片秒数分段")
+            sub.add_argument(
+                "--overlap", type=float, default=0, help="相邻片段重叠秒数"
+            )
+            sub.add_argument("--speed", type=float, default=1, help="播放倍速 0.5 至 2")
         if name == "finish":
-            sub.add_argument("--preview", action="store_true")
-        if name == "sheet":
-            sub.add_argument("--scene", action="store_true", help="查看候选画面")
+            actor = sub.add_mutually_exclusive_group(required=True)
+            actor.add_argument("--owner")
+            actor.add_argument(
+                "--accept", metavar="ROUND", help="按轮次提交已交接的稿件"
+            )
+            options = sub.add_mutually_exclusive_group()
+            options.add_argument("--preview", action="store_true")
+            options.add_argument(
+                "--ready", action="store_true", help="完成核验，转为待提交"
+            )
+        if name in ("sheet", "compare", "frame"):
             sub.add_argument("--ids", nargs="+", default=[])
+            sub.add_argument(
+                "--range", action="store_true", help="按 --ids 首尾编号连续查阅"
+            )
+        if name in ("sheet", "compare"):
             sub.add_argument("--doubts", action="store_true", help="只查机器疑点")
+        if name == "sheet":
+            sub.add_argument("--compact", action="store_true", help="每页容纳双倍画面")
+            sub.add_argument("--scene", action="store_true", help="查看候选画面")
             sub.add_argument("--step", type=float, help="按固定秒数查看场景")
-        if name in ("restore", "sheet"):
+        if name in ("restore", "sheet", "compare"):
             sub.add_argument("--start", type=float, default=0)
             sub.add_argument("--end", type=float, default=math.inf)
         if name == "cache":
@@ -158,25 +191,31 @@ def cache(project, key, clear):
         return {"bytes": sum(sizes.values()), "paths": sizes, "cleared": clear}
 
 
-def run_one(a, args, tools):
+def run_one(a, args, tools, audio=None):
     import positioning
     import review
 
     cmd = args.cmd
     if cmd == "prepare":
-        return {
-            "processed": prepare(a, tools, args.stage, args.force),
-            **a.status(tools),
-        }
+        if audio is None:
+            processed = prepare(a, tools, args.stage, args.force)
+        else:
+            processed = audio + prepare(a, tools, "screen", args.force)
+            processed += prepare(a, tools, "compare", args.force)
+        return {"processed": processed, **a.status(tools)}
     if cmd == "probe":
         return media.probe(a.video, tools)
     if cmd == "begin":
         return review.begin(a, args.owner)
-    if cmd in ("finish", "shelve"):
+    if cmd == "handoff":
+        return review.handoff(a, args.owner, args.to)
+    if cmd == "shelve":
+        return review.complete(a, args.owner, shelve=True)
+    if cmd == "finish":
         return review.complete(
-            a, args.owner, cmd == "shelve", getattr(args, "preview", False)
+            a, args.owner, preview=args.preview, ready=args.ready, accept=args.accept
         )
-    if cmd in ("sync", "find", "export") and a.pending():
+    if cmd in ("sync", "find", "export", "compare") and a.pending():
         raise ValueError("请先运行 prepare，更新原片或配套材料")
     if cmd == "export":
         from reports import export
@@ -188,31 +227,55 @@ def run_one(a, args, tools):
     if cmd == "find":
         return positioning.find(a, args.query)
     if cmd == "verify":
-        return review.verify(a, tools)
+        return review.verify(a, tools, full=getattr(args, "full", False))
+    if cmd == "compare":
+        rows = media.select_rows(
+            a.comparison(), args.start, args.end, args.ids, args.doubts, args.range
+        )
+        result = []
+        fields = ("id", "t", "end", "flags", "voice_range")
+        for r in rows:
+            voice_only = r.get("channel") == "原声" or r.get("supplement")
+            row = {k: r[k] for k in fields if k in r}
+            row.update(
+                screen="" if voice_only else r["text"],
+                voice=r["text"] if voice_only else r.get("voice", ""),
+                draft=r.get("draft", ""),
+            )
+            result.append(row)
+        return result
     if cmd == "sheet":
         from pictures import sheet
 
         return sheet(
-            a, args.scene, args.start, args.end, args.ids, args.doubts, args.step
+            a,
+            args.scene,
+            args.start,
+            args.end,
+            args.ids,
+            args.doubts,
+            args.step,
+            compact=args.compact,
+            is_range=args.range,
         )
     if cmd in ("frame", "clip"):
-        t = args.start
         duration = a.state.get("duration") or float(
             media.probe(a.video, tools)["format"]["duration"]
         )
-        if not 0 <= t < duration:
-            raise ValueError("提取时间应在原片内")
         if cmd == "clip":
-            if not t < args.end <= duration + 0.1:
-                raise ValueError("核对起止时间")
-            file = a.cache / "clips" / f"{t:.3f}-{args.end:.3f}.mp3"
-            media.clip(a.video, tools, t, args.end, file)
-        else:
-            from pictures import frame
+            return media.clips(
+                a,
+                tools,
+                duration,
+                args.start,
+                args.end,
+                segment=args.segment,
+                overlap=args.overlap,
+                speed=args.speed,
+            )
+        from pictures import frames
 
-            file = a.cache / "frames" / f"{t:.3f}.jpg"
-            frame(a.video, t, file)
-        return file
+        return frames(a, duration, args.times, args.ids, args.range)
     if cmd == "restore":
         from pictures import restore
 
@@ -225,6 +288,61 @@ def run_one(a, args, tools):
             "selected": len(selected),
         }
     raise ValueError(cmd)
+
+
+def prepare_audio(a, tools, force):
+    with a.guard():
+        a.state = a.get("state", {})
+        return prepare(a, tools, "audio", force)
+
+
+def run_articles(project, args, tools):
+    batch = list(articles(project, args.id))
+    delivery = args.cmd == "verify" and args.id is None
+    if delivery:
+        if not batch:
+            raise ValueError("项目尚未登记篇目")
+        seen = {}
+        for a in batch:
+            for path in (a.video, a.final):
+                if path in seen:
+                    raise ValueError(f"篇目 {seen[path]} 和 {a.id} 共用路径 {path}")
+                seen[path] = a.id
+
+    failed = False
+    with ExitStack() as stack:
+        work = {}
+        if args.cmd == "prepare" and args.stage == "all" and len(batch) > 1:
+            # 后台依次处理音轨，前台接手画面和对照。等音轨时释放篇目锁。
+            pool = ThreadPoolExecutor(max_workers=1)
+            stack.callback(pool.shutdown, cancel_futures=True)
+            work = {
+                a.id: pool.submit(prepare_audio, a, tools, args.force) for a in batch
+            }
+        for a in batch:
+            try:
+                if args.cmd == "status":
+                    emit(a.status(tools))
+                    continue
+                audio = work[a.id].result() if work else None
+                with a.guard():
+                    a.state = a.get("state", {})
+                    result = run_one(a, args, tools, audio)
+                emit({"id": a.id, "result": result})
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                emit({"id": a.id, "error": str(exc)})
+                failed = True
+    if delivery and not failed:
+        from reports import verify_project
+
+        emit(
+            {
+                "project": project.name,
+                "articles": len(batch),
+                "result": verify_project(project, tools),
+            }
+        )
+    return int(failed)
 
 
 def main():
@@ -245,6 +363,12 @@ def main():
         emit(init(args.project))
         return 0
     project = directory(args.project) if args.project else None
+    if args.cmd == "claim":
+        from review import claim
+
+        result = claim(project, args.ids, args.owner, tools)
+        emit(result)
+        return int(result["id"] is None and bool(result["errors"]))
     if args.cmd == "cache":
         emit(cache(project, args.id, args.clear))
         return 0
@@ -269,19 +393,7 @@ def main():
             )
         )
         return 0
-    failed = False
-    for a in articles(project, args.id):
-        try:
-            if args.cmd == "status":
-                emit(a.status(tools))
-            else:
-                with a.guard():
-                    a.state = a.get("state", {})
-                    emit({"id": a.id, "result": run_one(a, args, tools)})
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-            emit({"id": a.id, "error": str(exc)})
-            failed = True
-    return int(failed)
+    return run_articles(project, args, tools)
 
 
 if __name__ == "__main__":

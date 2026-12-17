@@ -5,16 +5,45 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+import alignment
 import media
+import proof
 
 TOOLS = media.tools(ROOT)
 
 
+def run(article, command, *options):
+    args = proof.parser().parse_args([command, "20261216_讲座", "001", *options])
+    return proof.run_one(article, args, TOOLS)
+
+
 class TranscriptTest(unittest.TestCase):
+    def test_three_sources_keep_unsubtitled_speech_and_filter_machine_doubts(self):
+        screen = [{"t": 0, "end": 1, "text": "甲"}, {"t": 2, "end": 3, "text": "丙"}]
+        audio = [
+            screen[0],
+            {"t": 1, "end": 2, "text": "乙"},
+            dict(screen[1], text="丁"),
+        ]
+        rows = alignment.compare(screen, audio, "甲乙丙")
+        a = SimpleNamespace(comparison=lambda: rows, pending=list)
+        first, second = run(
+            a, "compare", "--range", "--ids", "M0001", "M0003", "--doubts"
+        )
+        self.assertEqual(
+            (first["id"], first["screen"], first["voice"]), ("M0002", "", "乙")
+        )
+        self.assertEqual(
+            (second["screen"], second["voice"], second["draft"]), ("丙", "丁", "丙")
+        )
+        self.assertIn("声画待辨", second["flags"])
+        self.assertEqual(run(a, "compare", "--start", "1", "--end", "2"), [first])
+
     def test_whisper_overrun_keeps_original_boundaries_and_isolates_outside(self):
         outside = {"t": 10, "end": 13, "text": "片外"}
         result = {"rows": [{"t": 9, "end": 11, "text": "结尾"}, outside]}
@@ -67,16 +96,78 @@ class MediaTest(unittest.TestCase):
                 "sine=duration=2",
                 "-i",
                 self.sub,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=20:duration=2",
                 "-map",
                 "0:a",
                 "-map",
                 "1:s",
-                "-c",
+                "-map",
+                "2:v",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "ffv1",
+                "-c:s",
                 "copy",
                 self.video,
             ],
             check=True,
         )
+        self.article = SimpleNamespace(
+            cache=self.directory,
+            video=self.video,
+            state={"duration": 2, "files": {"video": {"sha": "test"}}},
+            pending=list,
+        )
+
+    def test_compact_pages_and_full_frames_share_ids_and_times(self):
+        a = self.article
+        screen = {
+            "profile": {"roi": [0, 0.8, 1, 1]},
+            "candidates": [{"times": [0.25, 1.5]}],
+        }
+        a.get = {"screen": screen}.get
+        rows = [
+            {"id": f"M{i + 1:04}", "t": i / 20, "end": (i + 1) / 20, "at": i / 20}
+            for i in range(35)
+        ]
+        a.comparison = lambda: rows
+        a.reference = lambda: [dict(rows[2], id="L001-0007")]
+        batch = run(a, "sheet", "--compact")
+        self.assertLess(len(batch["sheets"]), len(run(a, "sheet")["sheets"]))
+        self.assertEqual(batch["frames"], len(rows))
+        points = [p for page in batch["pages"] for p in page["items"]]
+        self.assertEqual(
+            [(p["id"], p["at"]) for p in points], [(r["id"], r["at"]) for r in rows]
+        )
+        self.assertEqual(batch, run(a, "sheet", "--compact"))
+        scene = run(a, "sheet", "--compact", "--scene", "--ids", "C0001")
+        frames = run(a, "frame", "--ids", "M0003", "L001-0007", "C0001")
+        self.assertEqual([p["at"] for p in frames], [0.1, 0.1, 0.25, 1.5])
+        self.assertEqual([p["at"] for p in scene["pages"][0]["items"]], [0.25, 1.5])
+        self.assertTrue(all(p["file"].is_file() for p in frames))
+        raw = run(a, "frame", "1.5", "0.25")
+        self.assertEqual(raw[0]["file"], run(a, "frame", "1.5"))
+        self.assertNotEqual(raw[0]["file"].read_bytes(), raw[1]["file"].read_bytes())
+
+    @unittest.skipUnless(TOOLS["ffprobe"], "需要 ffprobe")
+    def test_overlapping_fast_clips_use_original_timeline_and_stop_at_end(self):
+        a = self.article
+        parts = run(
+            a, "clip", "0.25", "--segment", "1", "--overlap", "0.5", "--speed", "2"
+        )
+        self.assertEqual(
+            [(p["t"], p["end"]) for p in parts], [(0.25, 1.25), (0.75, 1.75), (1.25, 2)]
+        )
+        for p in parts:
+            duration = float(media.probe(p["file"], TOOLS)["format"]["duration"])
+            self.assertAlmostEqual(duration, (p["end"] - p["t"]) / 2, delta=0.1)
+        self.assertNotEqual(parts[0]["file"], run(a, "clip", "0.25", "1.25"))
+        with self.assertRaises(ValueError):
+            run(a, "clip", "--segment", "1", "--overlap", "1")
 
     def test_subtitles_by_absolute_stream_index_match_sidecar(self):
         expected = [{"t": 0.125, "end": 1.875, "text": "第一行\n第二行"}]
